@@ -311,6 +311,20 @@ export class MCPServer {
         throw new Error(`Output validation failed: ${validated.error.message}`);
       }
 
+      // Provider handlers can return a schema-valid failure envelope without
+      // throwing. Do not report that as a successful operation or telemetry sample.
+      // Keep this outside retry handling: a returned failure is not permission
+      // to replay a potentially accepted mutation.
+      const outcome = validated.data;
+      if (typeof outcome === 'object' && outcome !== null &&
+          (('error' in outcome && typeof outcome.error === 'string') ||
+           ('success' in outcome && outcome.success === false))) {
+        const durationMs = Date.now() - start;
+        this.record(requestId, request.tool, false, durationMs);
+        return { success: false, error: 'Tool reported an unsuccessful result',
+          data: outcome as T, requestId, durationMs, tool: request.tool };
+      }
+
       const durationMs = Date.now() - start;
       this.record(requestId, request.tool, true, durationMs);
       return { success: true, data: validated.data as T, requestId, durationMs, tool: request.tool };
