@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { readFileSync, realpathSync } from 'fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'fs';
 import { timingSafeEqual } from 'crypto';
 import { isAbsolute, relative, resolve } from 'path';
 import {
@@ -138,7 +138,21 @@ const readFileTool: MCPTool = {
       throw new Error('Requested file resolves outside MCP_READ_ROOT');
     }
 
-    const raw = readFileSync(target);
+    // Refuse devices, directories and pipes before opening. Nonblocking open
+    // and descriptor validation also cover replacement with a FIFO after stat.
+    if (!statSync(target).isFile()) {
+      throw new Error('Requested path is not a regular file');
+    }
+    const fd = openSync(target, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    let raw: Buffer;
+    try {
+      if (!fstatSync(fd).isFile()) {
+        throw new Error('Requested path is not a regular file');
+      }
+      raw = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     const content = encoding === 'base64' ? raw.toString('base64') : raw.toString('utf-8');
     return { content, sizeBytes: raw.byteLength, encoding };
   },
