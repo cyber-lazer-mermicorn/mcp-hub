@@ -66,3 +66,38 @@ test('stdio rejects missing launch authorization and oversized frames', { timeou
   assert.equal(oversized.status, 1);
   assert.equal(oversized.stdout, '');
 });
+
+test('stdio preserves frame boundaries at the exact byte limit and after reuse', { timeout: 15000 }, () => {
+  const prefix = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"padding":"';
+  const suffix = '"}}';
+  const frame = prefix + 'x'.repeat(1024 * 1024 - Buffer.byteLength(prefix + suffix)) + suffix;
+  const next = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' });
+  const result = spawnSync(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token' },
+    input: frame + '\n' + next + '\n', encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n').map(JSON.parse), [
+    { jsonrpc: '2.0', id: 1, result: {} },
+    { jsonrpc: '2.0', id: 2, result: {} },
+  ]);
+});
+
+test('stdio assembles fragmented UTF-8 and rejects a truncated final frame', { timeout: 15000 }, async t => {
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(() => child.kill());
+  const payload = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: '🌈', method: 'ping' }) + '\n');
+  for (const byte of payload) {
+    await new Promise((resolve, reject) => child.stdin.write(Buffer.from([byte]), error => error ? reject(error) : resolve()));
+  }
+  const response = await lines.next();
+  assert.equal(response.done, false);
+  assert.deepEqual(JSON.parse(response.value), { jsonrpc: '2.0', id: '🌈', result: {} });
+  child.stdin.end('{"jsonrpc":');
+  assert.deepEqual(await exit, [1, null]);
+});
