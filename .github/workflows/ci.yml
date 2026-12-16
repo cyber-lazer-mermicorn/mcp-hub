@@ -18,3 +18,15 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Official SDK consumer (isolated test install)
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          sdk_dir="$(mktemp -d)"
+          trap 'rm -rf "$sdk_dir"' EXIT
+          printf '{"private":true}\n' > "$sdk_dir/package.json"
+          npm install --prefix "$sdk_dir" --ignore-scripts --save-exact @modelcontextprotocol/client@2.5.0
+          npm --prefix "$sdk_dir" audit --audit-level=low
+          npm --prefix "$sdk_dir" ls @modelcontextprotocol/client
+          cp tests/sdk-consumer.mjs "$sdk_dir/"
+          MCP_HUB_ENTRY="$PWD/dist/stdio/stdio.js" node --test "$sdk_dir/sdk-consumer.mjs"
