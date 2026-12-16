@@ -21,6 +21,7 @@ const linearGQL = async (query: string, variables: Record<string, any> = {}) => 
 
 export const linearListIssuesTool: MCPTool = {
   name: 'linear_list_issues',
+  retrySafe: true,
   description: 'List your assigned Linear issues',
   inputSchema: z.object({
     first: z.number().optional().default(20),

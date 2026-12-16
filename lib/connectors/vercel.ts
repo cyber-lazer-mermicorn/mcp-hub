@@ -6,6 +6,7 @@ import type { MCPTool } from '../mcp';
 
 export const vercelListDeploymentsTool: MCPTool = {
   name: 'vercel_list_deployments',
+  retrySafe: true,
   description: 'List recent Vercel deployments for your account',
   inputSchema: z.object({
     projectId: z.string().optional(),
@@ -36,6 +37,7 @@ export const vercelListDeploymentsTool: MCPTool = {
 
 export const vercelGetProjectTool: MCPTool = {
   name: 'vercel_get_project',
+  retrySafe: true,
   description: 'Get details for a specific Vercel project by name or ID',
   inputSchema: z.object({
     idOrName: z.string(),

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { readFileSync, realpathSync } from 'fs';
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'fs';
 import { timingSafeEqual } from 'crypto';
 import { isAbsolute, relative, resolve } from 'path';
 import {
@@ -20,6 +20,8 @@ export interface MCPTool {
   description: string;
   inputSchema: z.ZodSchema;
   outputSchema: z.ZodSchema;
+  // Opt in only when replay cannot create additional external side effects.
+  retrySafe?: boolean;
   // MCPServer validates inputSchema before invoking the handler.
   handler: (input: z.infer<z.ZodTypeAny>) => Promise<unknown>;
 }
@@ -52,6 +54,8 @@ const CIRCUIT_FAILURE_THRESHOLD = 5;
 const CIRCUIT_RESET_MS = 60_000;
 const MAX_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 200;
+const MAX_READ_BYTES = 8 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
 
 // ─── Tool Registry ────────────────────────────────────────────────────────────
 
@@ -103,7 +107,8 @@ export class ToolRegistry {
 
 const readFileTool: MCPTool = {
   name: 'read_file',
-  description: 'Read the UTF-8 contents of a local file by absolute or relative path.',
+  retrySafe: true,
+  description: 'Read a local file relative to MCP_READ_ROOT, up to 8 MiB.',
   inputSchema: z.object({
     path: z.string().min(1),
     encoding: z.enum(['utf-8', 'base64']).optional().default('utf-8'),
@@ -135,7 +140,38 @@ const readFileTool: MCPTool = {
       throw new Error('Requested file resolves outside MCP_READ_ROOT');
     }
 
-    const raw = readFileSync(target);
+    // Refuse devices, directories and pipes before opening. Nonblocking open
+    // and descriptor validation also cover replacement with a FIFO after stat.
+    if (!statSync(target).isFile()) {
+      throw new Error('Requested path is not a regular file');
+    }
+    const fd = openSync(target, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    let raw: Buffer;
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile()) {
+        throw new Error('Requested path is not a regular file');
+      }
+      if (info.size > MAX_READ_BYTES) {
+        throw new Error('Requested file exceeds 8 MiB read limit');
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      // Bound actual bytes, not only the initial stat: a file can grow while read.
+      while (total <= MAX_READ_BYTES) {
+        const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, MAX_READ_BYTES + 1 - total));
+        const count = readSync(fd, chunk, 0, chunk.length, null);
+        if (count === 0) break;
+        total += count;
+        if (total > MAX_READ_BYTES) {
+          throw new Error('Requested file exceeds 8 MiB read limit');
+        }
+        chunks.push(chunk.subarray(0, count));
+      }
+      raw = Buffer.concat(chunks, total);
+    } finally {
+      closeSync(fd);
+    }
     const content = encoding === 'base64' ? raw.toString('base64') : raw.toString('utf-8');
     return { content, sizeBytes: raw.byteLength, encoding };
   },
@@ -214,6 +250,7 @@ export class MCPServer {
   private async withRetry<T>(
     fn: () => Promise<T>,
     toolName: string,
+    retrySafe: boolean,
     attempt = 0
   ): Promise<T> {
     try {
@@ -222,10 +259,10 @@ export class MCPServer {
       return result;
     } catch (err: unknown) {
       this.recordCircuit(toolName, true);
-      if (attempt >= MAX_RETRIES - 1) throw err;
+      if (!retrySafe || attempt >= MAX_RETRIES - 1) throw err;
       const delay = RETRY_BASE_DELAY_MS * 2 ** attempt;
       await new Promise((r) => setTimeout(r, delay));
-      return this.withRetry(fn, toolName, attempt + 1);
+      return this.withRetry(fn, toolName, retrySafe, attempt + 1);
     }
   }
 
@@ -253,15 +290,15 @@ export class MCPServer {
 
     try {
       this.requireAuthentication(request.authorization);
-      this.checkCircuit(request.tool);
       const tool = this.registry.get(request.tool);
+      this.checkCircuit(tool.name);
 
       const parsed = tool.inputSchema.safeParse(request.input);
       if (!parsed.success) {
         throw new Error(`Input validation failed: ${parsed.error.message}`);
       }
 
-      const raw = await this.withRetry(() => tool.handler(parsed.data), request.tool);
+      const raw = await this.withRetry(() => tool.handler(parsed.data), request.tool, tool.retrySafe === true);
 
       const validated = tool.outputSchema.safeParse(raw);
       if (!validated.success) {
@@ -287,15 +324,16 @@ export class MCPServer {
   }
 
   stats(): Record<string, { calls: number; errors: number; avgMs: number }> {
-    const acc: Record<string, { calls: number; errors: number; totalMs: number }> = {};
+    const acc = new Map<string, { calls: number; errors: number; totalMs: number }>();
     for (const entry of this.telemetry) {
-      if (!acc[entry.tool]) acc[entry.tool] = { calls: 0, errors: 0, totalMs: 0 };
-      acc[entry.tool].calls++;
-      acc[entry.tool].totalMs += entry.durationMs;
-      if (!entry.success) acc[entry.tool].errors++;
+      const totals = acc.get(entry.tool) ?? { calls: 0, errors: 0, totalMs: 0 };
+      totals.calls++;
+      if (!entry.success) totals.errors++;
+      totals.totalMs += entry.durationMs;
+      acc.set(entry.tool, totals);
     }
     return Object.fromEntries(
-      Object.entries(acc).map(([name, s]) => [
+      Array.from(acc, ([name, s]) => [
         name,
         { calls: s.calls, errors: s.errors, avgMs: Math.round(s.totalMs / s.calls) },
       ])
