@@ -370,6 +370,12 @@ export class MCPServer {
     }));
   }
 
+  describeTools() {
+    return this.registry.list().map(({ name, description, inputSchema }) => ({
+      name, description, inputSchema: z.toJSONSchema(inputSchema, { io: 'input' }),
+    }));
+  }
+
   health(): { status: 'healthy' | 'degraded'; tools: number; openCircuits: string[] } {
     const openCircuits = this.registry
       .names()
