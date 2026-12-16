@@ -20,6 +20,8 @@ export interface MCPTool {
   description: string;
   inputSchema: z.ZodSchema;
   outputSchema: z.ZodSchema;
+  // Opt in only when replay cannot create additional external side effects.
+  retrySafe?: boolean;
   // MCPServer validates inputSchema before invoking the handler.
   handler: (input: z.infer<z.ZodTypeAny>) => Promise<unknown>;
 }
@@ -103,6 +105,7 @@ export class ToolRegistry {
 
 const readFileTool: MCPTool = {
   name: 'read_file',
+  retrySafe: true,
   description: 'Read the UTF-8 contents of a local file by absolute or relative path.',
   inputSchema: z.object({
     path: z.string().min(1),
@@ -214,6 +217,7 @@ export class MCPServer {
   private async withRetry<T>(
     fn: () => Promise<T>,
     toolName: string,
+    retrySafe: boolean,
     attempt = 0
   ): Promise<T> {
     try {
@@ -222,10 +226,10 @@ export class MCPServer {
       return result;
     } catch (err: unknown) {
       this.recordCircuit(toolName, true);
-      if (attempt >= MAX_RETRIES - 1) throw err;
+      if (!retrySafe || attempt >= MAX_RETRIES - 1) throw err;
       const delay = RETRY_BASE_DELAY_MS * 2 ** attempt;
       await new Promise((r) => setTimeout(r, delay));
-      return this.withRetry(fn, toolName, attempt + 1);
+      return this.withRetry(fn, toolName, retrySafe, attempt + 1);
     }
   }
 
@@ -261,7 +265,7 @@ export class MCPServer {
         throw new Error(`Input validation failed: ${parsed.error.message}`);
       }
 
-      const raw = await this.withRetry(() => tool.handler(parsed.data), request.tool);
+      const raw = await this.withRetry(() => tool.handler(parsed.data), request.tool, tool.retrySafe === true);
 
       const validated = tool.outputSchema.safeParse(raw);
       if (!validated.success) {

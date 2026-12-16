@@ -42,6 +42,7 @@ const columnSchema = z.string().regex(identifier, 'filter keys must be simple id
 
 export const supabaseQueryTool: MCPTool = {
   name: 'supabase_query',
+  retrySafe: true,
   description: 'Run a bounded SELECT query against an explicitly approved Supabase table.',
   inputSchema: z.object({
     table: tableSchema,
