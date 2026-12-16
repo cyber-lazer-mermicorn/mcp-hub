@@ -65,4 +65,46 @@ describe('MCPServer replay safety with real HTTP requests', () => {
     expect(result.data).toEqual({ rows: [{ id: 1 }], count: 1, error: null });
     expect(calls).toBe(2);
   });
+
+  it('reports an upstream HTTP rejection as a failed read and failed telemetry', async () => {
+    let calls = 0;
+    await configureLocalEndpoint((_req, res) => {
+      calls++;
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('local fixture denied');
+    });
+    const server = new MCPServer();
+    const result = await server.handle({
+      tool: 'supabase_query',
+      input: { table: 'approved_records' },
+      authorization: 'test-only-token',
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('Tool reported an unsuccessful result');
+    expect(result.data).toEqual({ rows: [], count: 0, error: 'local fixture denied' });
+    expect(server.stats().supabase_query).toMatchObject({ calls: 1, errors: 1 });
+    expect(calls).toBe(1);
+  });
+
+  it('reports a rejected insert as failed without replaying it', async () => {
+    let calls = 0;
+    await configureLocalEndpoint((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        calls++;
+        res.writeHead(409, { 'Content-Type': 'text/plain' });
+        res.end('local fixture conflict');
+      });
+    });
+    const server = new MCPServer();
+    const result = await server.handle({
+      tool: 'supabase_insert',
+      input: { table: 'approved_records', data: { label: 'local-only' } },
+      authorization: 'test-only-token',
+    });
+    expect(result.success).toBe(false);
+    expect(result.data).toEqual({ success: false, inserted: null, error: 'local fixture conflict' });
+    expect(server.stats().supabase_insert).toMatchObject({ calls: 1, errors: 1 });
+    expect(calls).toBe(1);
+  });
 });
