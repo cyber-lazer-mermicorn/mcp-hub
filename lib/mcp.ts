@@ -22,6 +22,8 @@ export interface MCPTool {
   outputSchema: z.ZodSchema;
   // Opt in only when replay cannot create additional external side effects.
   retrySafe?: boolean;
+  // Local caller/path failures must not open a shared provider circuit.
+  circuitBreaker?: boolean;
   // MCPServer validates inputSchema before invoking the handler.
   handler: (input: z.infer<z.ZodTypeAny>) => Promise<unknown>;
 }
@@ -107,7 +109,7 @@ export class ToolRegistry {
 
 const readFileTool: MCPTool = {
   name: 'read_file',
-  retrySafe: true,
+  circuitBreaker: false,
   description: 'Read a local file relative to MCP_READ_ROOT, up to 8 MiB.',
   inputSchema: z.object({
     path: z.string().min(1),
@@ -251,18 +253,19 @@ export class MCPServer {
     fn: () => Promise<T>,
     toolName: string,
     retrySafe: boolean,
+    circuitBreaker: boolean,
     attempt = 0
   ): Promise<T> {
     try {
       const result = await fn();
-      this.recordCircuit(toolName, false);
+      if (circuitBreaker) this.recordCircuit(toolName, false);
       return result;
     } catch (err: unknown) {
-      this.recordCircuit(toolName, true);
+      if (circuitBreaker) this.recordCircuit(toolName, true);
       if (!retrySafe || attempt >= MAX_RETRIES - 1) throw err;
       const delay = RETRY_BASE_DELAY_MS * 2 ** attempt;
       await new Promise((r) => setTimeout(r, delay));
-      return this.withRetry(fn, toolName, retrySafe, attempt + 1);
+      return this.withRetry(fn, toolName, retrySafe, circuitBreaker, attempt + 1);
     }
   }
 
@@ -291,14 +294,17 @@ export class MCPServer {
     try {
       this.requireAuthentication(request.authorization);
       const tool = this.registry.get(request.tool);
-      this.checkCircuit(tool.name);
+      const circuitBreaker = tool.circuitBreaker !== false;
+      if (circuitBreaker) this.checkCircuit(tool.name);
 
       const parsed = tool.inputSchema.safeParse(request.input);
       if (!parsed.success) {
         throw new Error(`Input validation failed: ${parsed.error.message}`);
       }
 
-      const raw = await this.withRetry(() => tool.handler(parsed.data), request.tool, tool.retrySafe === true);
+      const raw = await this.withRetry(
+        () => tool.handler(parsed.data), tool.name, tool.retrySafe === true, circuitBreaker,
+      );
 
       const validated = tool.outputSchema.safeParse(raw);
       if (!validated.success) {

@@ -47,6 +47,22 @@ describe('read_file regular-file handling', () => {
     expect(invalid).toMatchObject({ success: false, error: expect.stringContaining('Input validation failed') });
   });
 
+  it('isolates caller-specific missing file errors from subsequent valid reads', async () => {
+    const server = new MCPServer();
+    for (let i = 0; i < 6; i++) {
+      const result = await server.handle({
+        tool: 'read_file', input: { path: `missing-${i}.txt` }, authorization: 'local-test-only',
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).not.toContain('Circuit open');
+    }
+    expect(server.health().openCircuits).not.toContain('read_file');
+    writeFileSync(join(root, 'valid.txt'), 'still available');
+    expect(await server.handle({
+      tool: 'read_file', input: { path: 'valid.txt' }, authorization: 'local-test-only',
+    })).toMatchObject({ success: true, data: { content: 'still available' } });
+  });
+
   it('accepts a regular file exactly at the 8 MiB limit', async () => {
     const size = 8 * 1024 * 1024;
     writeFileSync(join(root, 'boundary.txt'), Buffer.alloc(size, 97));
