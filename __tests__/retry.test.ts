@@ -107,4 +107,43 @@ describe('MCPServer replay safety with real HTTP requests', () => {
     expect(server.stats().supabase_insert).toMatchObject({ calls: 1, errors: 1 });
     expect(calls).toBe(1);
   });
+
+  it('preserves query controls and uses SQL null filtering on the actual request', async () => {
+    let requested: URL | undefined;
+    await configureLocalEndpoint((req, res) => {
+      requested = new URL(req.url ?? '/', 'http://127.0.0.1');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+    });
+    const result = await new MCPServer().handle({
+      tool: 'supabase_query',
+      input: { table: 'approved_records', select: 'id', limit: 3, filter: { deleted_at: null, active: false } },
+      authorization: 'test-only-token',
+    });
+    expect(result.success).toBe(true);
+    expect(requested?.searchParams.get('select')).toBe('id');
+    expect(requested?.searchParams.get('limit')).toBe('3');
+    expect(requested?.searchParams.get('deleted_at')).toBe('is.null');
+    expect(requested?.searchParams.get('active')).toBe('eq.false');
+  });
+
+  it('rejects reserved filter keys before sending a provider request', async () => {
+    let calls = 0;
+    await configureLocalEndpoint((_req, res) => {
+      calls++;
+      res.end('[]');
+    });
+    const server = new MCPServer();
+    for (const key of ['select', 'limit', 'offset', 'order', 'and', 'or', 'on_conflict', 'columns']) {
+      const result = await server.handle({
+        tool: 'supabase_query',
+        input: { table: 'approved_records', limit: 3, filter: { [key]: 'unexpected' } },
+        authorization: 'test-only-token',
+      });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('Input validation failed');
+    }
+    expect(calls).toBe(0);
+  });
+
 });

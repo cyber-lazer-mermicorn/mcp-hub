@@ -38,7 +38,9 @@ function restUrl(baseUrl: string, table: string): URL {
 }
 
 const tableSchema = z.string().regex(identifier, 'table must be a simple identifier');
-const columnSchema = z.string().regex(identifier, 'filter keys must be simple identifiers');
+const columnSchema = z.string().regex(identifier, 'filter keys must be simple identifiers')
+  .refine((key) => !['select', 'limit', 'offset', 'order', 'and', 'or', 'on_conflict', 'columns'].includes(key),
+    'filter key conflicts with a PostgREST query control');
 
 const supabaseQueryToolInputSchema = z.object({
   table: tableSchema,
@@ -66,7 +68,7 @@ export const supabaseQueryTool: MCPTool = {
     endpoint.searchParams.set('limit', String(input.limit));
 
     for (const [column, value] of Object.entries(input.filter ?? {})) {
-      endpoint.searchParams.set(column, `eq.${String(value)}`);
+      endpoint.searchParams.set(column, value === null ? 'is.null' : `eq.${String(value)}`);
     }
 
     const response = await fetch(endpoint, {
