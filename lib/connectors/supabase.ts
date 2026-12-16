@@ -40,22 +40,25 @@ function restUrl(baseUrl: string, table: string): URL {
 const tableSchema = z.string().regex(identifier, 'table must be a simple identifier');
 const columnSchema = z.string().regex(identifier, 'filter keys must be simple identifiers');
 
+const supabaseQueryToolInputSchema = z.object({
+  table: tableSchema,
+  select: z.string().regex(selectExpression, 'select contains unsupported characters').optional().default('*'),
+  filter: z.record(columnSchema, z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
+  limit: z.number().int().positive().max(MAX_QUERY_LIMIT).optional().default(MAX_QUERY_LIMIT),
+});
+
 export const supabaseQueryTool: MCPTool = {
   name: 'supabase_query',
   retrySafe: true,
   description: 'Run a bounded SELECT query against an explicitly approved Supabase table.',
-  inputSchema: z.object({
-    table: tableSchema,
-    select: z.string().regex(selectExpression, 'select contains unsupported characters').optional().default('*'),
-    filter: z.record(columnSchema, z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
-    limit: z.number().int().positive().max(MAX_QUERY_LIMIT).optional().default(MAX_QUERY_LIMIT),
-  }),
+  inputSchema: supabaseQueryToolInputSchema,
   outputSchema: z.object({
     rows: z.array(z.unknown()),
     count: z.number(),
     error: z.string().nullable(),
   }),
-  handler: async (input) => {
+  handler: async (raw) => {
+    const input = supabaseQueryToolInputSchema.parse(raw);
     requireApprovedTable(input.table);
     const { url, anonKey } = getSupabaseConfig();
     const endpoint = restUrl(url, input.table);
@@ -78,19 +81,22 @@ export const supabaseQueryTool: MCPTool = {
   },
 };
 
+const supabaseInsertToolInputSchema = z.object({
+  table: tableSchema,
+  data: z.record(z.string(), z.unknown()),
+});
+
 export const supabaseInsertTool: MCPTool = {
   name: 'supabase_insert',
   description: 'Insert a validated row into an explicitly approved Supabase table using RLS-scoped credentials.',
-  inputSchema: z.object({
-    table: tableSchema,
-    data: z.record(z.string(), z.unknown()),
-  }),
+  inputSchema: supabaseInsertToolInputSchema,
   outputSchema: z.object({
     success: z.boolean(),
     inserted: z.unknown().nullable(),
     error: z.string().nullable(),
   }),
-  handler: async (input) => {
+  handler: async (raw) => {
+    const input = supabaseInsertToolInputSchema.parse(raw);
     requireApprovedTable(input.table);
     const { url, anonKey } = getSupabaseConfig();
     const response = await fetch(restUrl(url, input.table), {
