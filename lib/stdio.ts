@@ -68,7 +68,10 @@ async function run(): Promise<void> {
     } catch { return error(id, -32603, 'Internal error'); }
   }
 
-  let pending = Buffer.alloc(0);
+  // Allocate once: fragmented frames must not recopy the accumulated prefix.
+  // A complete frame is awaited before reusing this buffer.
+  const pending = Buffer.alloc(MAX_FRAME_BYTES);
+  let pendingLength = 0;
   // Serial processing gives backpressure and avoids overlapping mutations.
   for await (const chunk of process.stdin) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -76,15 +79,16 @@ async function run(): Promise<void> {
     while (start < bytes.length) {
       const end = bytes.indexOf(10, start);
       const part = bytes.subarray(start, end < 0 ? bytes.length : end);
-      if (pending.length + part.length > MAX_FRAME_BYTES) throw new Error('MCP frame exceeds 1 MiB');
-      pending = Buffer.concat([pending, part]);
+      if (pendingLength + part.length > MAX_FRAME_BYTES) throw new Error('MCP frame exceeds 1 MiB');
+      part.copy(pending, pendingLength);
+      pendingLength += part.length;
       if (end < 0) break;
-      if (pending.length) await dispatch(pending);
-      pending = Buffer.alloc(0);
+      if (pendingLength) await dispatch(pending.subarray(0, pendingLength));
+      pendingLength = 0;
       start = end + 1;
     }
   }
-  if (pending.length) throw new Error('Unterminated MCP frame');
+  if (pendingLength) throw new Error('Unterminated MCP frame');
 }
 
 run().catch(() => {
