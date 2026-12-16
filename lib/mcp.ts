@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'fs';
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'fs';
 import { timingSafeEqual } from 'crypto';
 import { isAbsolute, relative, resolve } from 'path';
 import {
@@ -54,6 +54,8 @@ const CIRCUIT_FAILURE_THRESHOLD = 5;
 const CIRCUIT_RESET_MS = 60_000;
 const MAX_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 200;
+const MAX_READ_BYTES = 8 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
 
 // ─── Tool Registry ────────────────────────────────────────────────────────────
 
@@ -106,7 +108,7 @@ export class ToolRegistry {
 const readFileTool: MCPTool = {
   name: 'read_file',
   retrySafe: true,
-  description: 'Read the UTF-8 contents of a local file by absolute or relative path.',
+  description: 'Read a local file relative to MCP_READ_ROOT, up to 8 MiB.',
   inputSchema: z.object({
     path: z.string().min(1),
     encoding: z.enum(['utf-8', 'base64']).optional().default('utf-8'),
@@ -146,10 +148,27 @@ const readFileTool: MCPTool = {
     const fd = openSync(target, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
     let raw: Buffer;
     try {
-      if (!fstatSync(fd).isFile()) {
+      const info = fstatSync(fd);
+      if (!info.isFile()) {
         throw new Error('Requested path is not a regular file');
       }
-      raw = readFileSync(fd);
+      if (info.size > MAX_READ_BYTES) {
+        throw new Error('Requested file exceeds 8 MiB read limit');
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      // Bound actual bytes, not only the initial stat: a file can grow while read.
+      while (total <= MAX_READ_BYTES) {
+        const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, MAX_READ_BYTES + 1 - total));
+        const count = readSync(fd, chunk, 0, chunk.length, null);
+        if (count === 0) break;
+        total += count;
+        if (total > MAX_READ_BYTES) {
+          throw new Error('Requested file exceeds 8 MiB read limit');
+        }
+        chunks.push(chunk.subarray(0, count));
+      }
+      raw = Buffer.concat(chunks, total);
     } finally {
       closeSync(fd);
     }

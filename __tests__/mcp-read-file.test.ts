@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -32,6 +32,24 @@ describe('read_file regular-file handling', () => {
     expect(await read('file.txt', 'base64')).toMatchObject({
       success: true, data: { content: Buffer.from(content).toString('base64'), sizeBytes: Buffer.byteLength(content), encoding: 'base64' },
     });
+  });
+
+  it('accepts a regular file exactly at the 8 MiB limit', async () => {
+    const size = 8 * 1024 * 1024;
+    writeFileSync(join(root, 'boundary.txt'), Buffer.alloc(size, 97));
+    const result = await read('boundary.txt');
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({ sizeBytes: size, encoding: 'utf-8' });
+    expect((result.data as { content: string }).content).toBe('a'.repeat(size));
+  });
+
+  it('rejects an oversized sparse file without returning content', async () => {
+    const path = join(root, 'oversized.txt');
+    writeFileSync(path, '');
+    truncateSync(path, 8 * 1024 * 1024 + 1);
+    const result = await read('oversized.txt');
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining('8 MiB read limit') });
+    expect(result.data).toBeUndefined();
   });
 
   it.skipIf(process.platform === 'win32')('rejects a real named pipe without opening a blocking reader', async () => {
