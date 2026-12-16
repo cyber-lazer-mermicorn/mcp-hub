@@ -48,6 +48,8 @@ async function run(): Promise<void> {
       return result({ protocolVersion: version, capabilities: { tools: {} },
         serverInfo: { name: 'mermicorn-mcp-hub', version: '1.0.0' } });
     }
+    // Explicit legacy signal for modern SDK auto-negotiation probes.
+    if (message.method === 'server/discover') return error(id, -32601, 'Method not found');
     if (message.method === 'ping') return result({});
     if (phase !== 'ready') return error(id, -32002, 'Server not initialized');
     try {
