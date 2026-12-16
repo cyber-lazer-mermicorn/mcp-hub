@@ -1,0 +1,68 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
+const { createInterface } = require('node:readline');
+const { mkdtempSync, writeFileSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+
+const entry = 'dist/stdio/stdio.js';
+test('stdio client discovers real schemas and executes confined file tool', { timeout: 15000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'mcp-stdio-'));
+  writeFileSync(join(root, 'sample.txt'), 'hello from real MCP');
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token', MCP_READ_ROOT: root },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(() => { child.kill(); rmSync(root, { recursive: true, force: true }); });
+  let id = 0;
+  const send = (message) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  const rpc = async (method, params) => {
+    const expected = ++id;
+    send({ id: expected, method, params });
+    const line = await lines.next();
+    assert.equal(line.done, false, 'server exited before replying');
+    const value = JSON.parse(line.value);
+    assert.equal(value.id, expected);
+    assert.equal(value.jsonrpc, '2.0');
+    return value;
+  };
+  assert.equal((await rpc('tools/list')).error.code, -32002);
+  const init = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'integration-test', version: '1' } });
+  assert.equal(init.result.protocolVersion, '2025-11-25');
+  assert.deepEqual(init.result.capabilities.tools, {});
+  send({ method: 'notifications/initialized' });
+  const listed = (await rpc('tools/list')).result.tools;
+  assert.equal(listed.length, 9);
+  const read = listed.find(tool => tool.name === 'read_file');
+  assert.equal(read.inputSchema.type, 'object');
+  assert.ok(read.inputSchema.required.includes('path'));
+  assert.equal(read.inputSchema.properties.path.type, 'string');
+  const success = (await rpc('tools/call', { name: 'read_file', arguments: { path: 'sample.txt' } })).result;
+  assert.equal(success.isError, false);
+  assert.equal(JSON.parse(success.content[0].text).content, 'hello from real MCP');
+  const rejected = (await rpc('tools/call', { name: 'read_file', arguments: { path: '../outside' } })).result;
+  assert.equal(rejected.isError, true);
+  assert.equal((await rpc('tools/call', { name: 'missing' })).error.code, -32602);
+  assert.equal((await rpc('unknown')).error.code, -32601);
+  assert.deepEqual((await rpc('ping')).result, {});
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+});
+
+test('stdio rejects missing launch authorization and oversized frames', { timeout: 15000 }, () => {
+  const missing = spawnSync(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: '' }, input: '', encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, '');
+  const oversized = spawnSync(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token' }, input: 'x'.repeat(1024 * 1024 + 1) + '\n',
+    encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(oversized.status, 1);
+  assert.equal(oversized.stdout, '');
+});

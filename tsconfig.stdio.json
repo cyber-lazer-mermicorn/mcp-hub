@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "incremental": false,
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "outDir": "dist/stdio",
+    "rootDir": "lib",
+    "types": [
+      "node"
+    ]
+  },
+  "include": [
+    "lib/mcp.ts",
+    "lib/stdio.ts",
+    "lib/connectors/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist"
+  ]
+}

@@ -4,8 +4,10 @@
   "description": "Universal agent communication layer via MCP",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "npm run typecheck",
-    "test": "vitest run"
+    "build": "npm run typecheck && npm run build:stdio",
+    "test": "vitest run && npm run build:stdio && node --test tests/stdio-process.cjs",
+    "build:stdio": "tsc -p tsconfig.stdio.json",
+    "start": "node dist/stdio/stdio.js"
   },
   "dependencies": {
     "next": "15.5.29",
