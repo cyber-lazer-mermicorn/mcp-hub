@@ -19,20 +19,23 @@ const linearGQL = async (query: string, variables: Record<string, any> = {}) => 
   return res.json();
 };
 
+const linearListIssuesToolInputSchema = z.object({
+  first: z.number().optional().default(20),
+  states: z.array(z.string()).optional(),
+});
+
 export const linearListIssuesTool: MCPTool = {
   name: 'linear_list_issues',
   retrySafe: true,
   description: 'List your assigned Linear issues',
-  inputSchema: z.object({
-    first: z.number().optional().default(20),
-    states: z.array(z.string()).optional(),
-  }),
+  inputSchema: linearListIssuesToolInputSchema,
   outputSchema: z.object({
     issues: z.array(z.any()),
     count: z.number(),
     error: z.string().nullable(),
   }),
-  handler: async (input) => {
+  handler: async (raw) => {
+    const input = linearListIssuesToolInputSchema.parse(raw);
     try {
       const data = await linearGQL(`
         query($first: Int) {
@@ -54,22 +57,25 @@ export const linearListIssuesTool: MCPTool = {
   },
 };
 
+const linearCreateIssueToolInputSchema = z.object({
+  teamId: z.string(),
+  title: z.string(),
+  description: z.string().optional(),
+  priority: z.number().min(0).max(4).optional().default(0),
+});
+
 export const linearCreateIssueTool: MCPTool = {
   name: 'linear_create_issue',
   description: 'Create a new issue in a Linear team',
-  inputSchema: z.object({
-    teamId: z.string(),
-    title: z.string(),
-    description: z.string().optional(),
-    priority: z.number().min(0).max(4).optional().default(0),
-  }),
+  inputSchema: linearCreateIssueToolInputSchema,
   outputSchema: z.object({
     success: z.boolean(),
     issueId: z.string().nullable(),
     url: z.string().nullable(),
     error: z.string().nullable(),
   }),
-  handler: async (input) => {
+  handler: async (raw) => {
+    const input = linearCreateIssueToolInputSchema.parse(raw);
     try {
       const data = await linearGQL(`
         mutation($teamId: String!, $title: String!, $description: String, $priority: Int) {

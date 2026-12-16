@@ -34,6 +34,19 @@ describe('read_file regular-file handling', () => {
     });
   });
 
+  it('uses UTF-8 when encoding is omitted and rejects unsupported encodings', async () => {
+    writeFileSync(join(root, 'default.txt'), 'default encoding');
+    const server = new MCPServer();
+    const result = await server.handle({
+      tool: 'read_file', input: { path: 'default.txt' }, authorization: 'local-test-only',
+    });
+    expect(result).toMatchObject({ success: true, data: { content: 'default encoding', encoding: 'utf-8' } });
+    const invalid = await server.handle({
+      tool: 'read_file', input: { path: 'default.txt', encoding: 'hex' }, authorization: 'local-test-only',
+    });
+    expect(invalid).toMatchObject({ success: false, error: expect.stringContaining('Input validation failed') });
+  });
+
   it('accepts a regular file exactly at the 8 MiB limit', async () => {
     const size = 8 * 1024 * 1024;
     writeFileSync(join(root, 'boundary.txt'), Buffer.alloc(size, 97));
