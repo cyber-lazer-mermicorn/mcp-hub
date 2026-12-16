@@ -257,8 +257,8 @@ export class MCPServer {
 
     try {
       this.requireAuthentication(request.authorization);
-      this.checkCircuit(request.tool);
       const tool = this.registry.get(request.tool);
+      this.checkCircuit(tool.name);
 
       const parsed = tool.inputSchema.safeParse(request.input);
       if (!parsed.success) {
@@ -291,15 +291,16 @@ export class MCPServer {
   }
 
   stats(): Record<string, { calls: number; errors: number; avgMs: number }> {
-    const acc: Record<string, { calls: number; errors: number; totalMs: number }> = {};
+    const acc = new Map<string, { calls: number; errors: number; totalMs: number }>();
     for (const entry of this.telemetry) {
-      if (!acc[entry.tool]) acc[entry.tool] = { calls: 0, errors: 0, totalMs: 0 };
-      acc[entry.tool].calls++;
-      acc[entry.tool].totalMs += entry.durationMs;
-      if (!entry.success) acc[entry.tool].errors++;
+      const totals = acc.get(entry.tool) ?? { calls: 0, errors: 0, totalMs: 0 };
+      totals.calls++;
+      if (!entry.success) totals.errors++;
+      totals.totalMs += entry.durationMs;
+      acc.set(entry.tool, totals);
     }
     return Object.fromEntries(
-      Object.entries(acc).map(([name, s]) => [
+      Array.from(acc, ([name, s]) => [
         name,
         { calls: s.calls, errors: s.errors, avgMs: Math.round(s.totalMs / s.calls) },
       ])
