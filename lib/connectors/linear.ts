@@ -16,11 +16,18 @@ const linearGQL = async (query: string, variables: Record<string, any> = {}) => 
     body: JSON.stringify({ query, variables }),
   });
   if (!res.ok) throw new Error(`Linear API error: ${await res.text()}`);
-  return res.json();
+  const envelope = await res.json();
+  if (envelope === null || typeof envelope !== 'object' || Array.isArray(envelope)) {
+    throw new Error('Invalid Linear GraphQL response');
+  }
+  if ('errors' in envelope && (!Array.isArray(envelope.errors) || envelope.errors.length > 0)) {
+    throw new Error('Linear GraphQL response contains errors');
+  }
+  return envelope;
 };
 
 const linearListIssuesToolInputSchema = z.object({
-  first: z.number().optional().default(20),
+  first: z.number().int().min(1).max(100).optional().default(20),
   states: z.array(z.string()).optional(),
 });
 
@@ -49,7 +56,8 @@ export const linearListIssuesTool: MCPTool = {
           }
         }
       `, { first: input.first });
-      const issues = data?.data?.viewer?.assignedIssues?.nodes ?? [];
+      const issues = data?.data?.viewer?.assignedIssues?.nodes;
+      if (!Array.isArray(issues)) throw new Error('Missing Linear assigned issue nodes');
       return { issues, count: issues.length, error: null };
     } catch (e: any) {
       return { issues: [], count: 0, error: e.message };
@@ -86,12 +94,11 @@ export const linearCreateIssueTool: MCPTool = {
         }
       `, input);
       const result = data?.data?.issueCreate;
-      return {
-        success: result?.success ?? false,
-        issueId: result?.issue?.id ?? null,
-        url: result?.issue?.url ?? null,
-        error: null,
-      };
+      if (result?.success !== true || typeof result.issue?.id !== 'string' ||
+          !result.issue.id || typeof result.issue?.url !== 'string' || !result.issue.url) {
+        throw new Error('Linear issue creation not confirmed');
+      }
+      return { success: true, issueId: result.issue.id, url: result.issue.url, error: null };
     } catch (e: any) {
       return { success: false, issueId: null, url: null, error: e.message };
     }
