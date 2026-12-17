@@ -271,6 +271,8 @@ test('Supabase response byte cap applies before parsing to both success and erro
     { status: 400, body: over },
     { status: 200, body: exact },
     { status: 201, body: '[{"id":42}]' },
+    { status: 200, body: exact, gzip: true },
+    { status: 400, body: 'private-provider-body' },
   ];
   const requests = [];
   const http = createServer(async (req, res) => {
@@ -313,8 +315,13 @@ test('Supabase response byte cap applies before parsing to both success and erro
   }
   child.stdin.end();
   assert.deepEqual(await exit, [0, null]);
-  assert.deepEqual(requests, ['GET', 'POST', 'GET', 'GET', 'POST']);
-  assert.deepEqual(results.map(result => result.isError), [true, true, true, false, false]);
+  assert.deepEqual(requests, ['GET', 'POST', 'GET', 'GET', 'POST', 'GET', 'GET']);
+  assert.deepEqual(results.map(result => result.isError), [true, true, true, false, false, false, true]);
+  assert.equal(results[0].content[0].text, 'Supabase response exceeds 1 MiB');
+  assert.equal(results[1].content[0].text, 'Supabase insert acknowledgment exceeds 1 MiB; write may have committed; do not retry blindly');
+  assert.equal(results[2].content[0].text, 'Supabase response exceeds 1 MiB');
+  assert.equal(results[6].content[0].text, 'Tool execution failed');
+  assert.deepEqual(JSON.parse(results[5].content[0].text), JSON.parse(results[3].content[0].text));
   assert.equal(JSON.parse(results[3].content[0].text).rows[0].padding.length,
     cap - Buffer.byteLength('[{"id":42,"padding":""}]'));
   assert.deepEqual(JSON.parse(results[4].content[0].text), { success: true, inserted: { id: 42 }, error: null });

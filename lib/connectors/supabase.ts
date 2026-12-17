@@ -84,6 +84,7 @@ export const supabaseQueryTool: MCPTool = {
     rows: z.array(z.unknown()),
     count: z.number(),
     error: z.string().nullable(),
+    failureCode: z.literal('response_too_large').optional(),
   }),
   handler: async (raw) => {
     const input = supabaseQueryToolInputSchema.parse(raw);
@@ -104,7 +105,7 @@ export const supabaseQueryTool: MCPTool = {
       },
     });
     const body = await boundedResponseText(response);
-    if (body === null) return { rows: [], count: 0, error: 'Supabase response exceeds 1 MiB' };
+    if (body === null) return { rows: [], count: 0, error: 'Supabase response exceeds 1 MiB', failureCode: 'response_too_large' };
     if (!response.ok) return { rows: [], count: 0, error: body };
     const rows: unknown = JSON.parse(body);
     // Validate actual returned rows against the requested bound, not just the URL.
@@ -129,6 +130,7 @@ export const supabaseInsertTool: MCPTool = {
     success: z.boolean(),
     inserted: z.unknown().nullable(),
     error: z.string().nullable(),
+    failureCode: z.literal('insert_ack_too_large').optional(),
   }),
   handler: async (raw) => {
     const input = supabaseInsertToolInputSchema.parse(raw);
@@ -145,7 +147,8 @@ export const supabaseInsertTool: MCPTool = {
       body: JSON.stringify(input.data),
     });
     const body = await boundedResponseText(response);
-    if (body === null) return { success: false, inserted: null, error: 'Supabase insert acknowledgment exceeds 1 MiB' };
+    if (body === null) return { success: false, inserted: null, error: 'Supabase insert acknowledgment exceeds 1 MiB; write may have committed; do not retry blindly',
+      failureCode: 'insert_ack_too_large' };
     if (!response.ok) return { success: false, inserted: null, error: body };
     const inserted: unknown = JSON.parse(body);
     // A 2xx alone is not confirmation of the requested single-row write.
