@@ -154,3 +154,56 @@ test('modern stateless requests require valid metadata on each call', { timeout:
   child.stdin.end();
   assert.deepEqual(await exit, [0, null]);
 });
+
+test('Supabase insert requires one returned row and never replays uncertain writes', { timeout: 15000 }, async t => {
+  const { createServer } = require('node:http');
+  const replies = [[], {}, [null], [{ id: 1 }, { id: 2 }], [{ id: 42, name: 'fixture' }]];
+  const requests = [];
+  const http = createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    requests.push({ method: req.method, url: req.url, prefer: req.headers.prefer,
+      body: JSON.parse(Buffer.concat(parts).toString()) });
+    res.writeHead(201, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(replies[requests.length - 1] ?? []));
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token',
+      SUPABASE_URL: 'http://127.0.0.1:' + http.address().port,
+      SUPABASE_ANON_KEY: 'test-only-key', SUPABASE_MCP_ALLOWED_TABLES: 'items' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(() => { child.kill(); http.closeAllConnections(); http.close(); });
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const results = [];
+  for (let id = 1; id <= replies.length; id++) {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+      params: { _meta: meta, name: 'supabase_insert', arguments: { table: 'items', data: { name: 'fixture' } } } }) + '\n');
+    const line = await lines.next();
+    assert.equal(line.done, false);
+    const response = JSON.parse(line.value);
+    assert.equal(response.id, id);
+    results.push(response.result);
+  }
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+  assert.equal(requests.length, replies.length);
+  for (const request of requests) {
+    assert.deepEqual(request, { method: 'POST', url: '/rest/v1/items',
+      prefer: 'return=representation', body: { name: 'fixture' } });
+  }
+  assert.deepEqual(results.map(result => result.isError), [true, true, true, true, false]);
+  for (const result of results.slice(0, -1)) {
+    assert.equal(result.content[0].text, 'Tool execution failed');
+  }
+  assert.deepEqual(JSON.parse(results.at(-1).content[0].text), {
+    success: true, inserted: { id: 42, name: 'fixture' }, error: null,
+  });
+});
