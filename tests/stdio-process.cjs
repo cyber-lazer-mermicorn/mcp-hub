@@ -461,3 +461,50 @@ test('Supabase deadline bounds header and body waits without replaying writes', 
   assert.deepEqual(JSON.parse(results[2].content[0].text), { rows: [{ id: 42 }], count: 1, error: null });
   assert.deepEqual(JSON.parse(results[3].content[0].text), { success: true, inserted: { id: 42 }, error: null });
 });
+
+
+test('Invalid Supabase deadline configuration fails explicitly without contacting provider', { timeout: 20000 }, async t => {
+  const { createServer } = require('node:http');
+  let requests = 0;
+  const http = createServer((req, res) => {
+    requests++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('[{"id":42}]');
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  t.after(() => { http.closeAllConnections(); http.close(); });
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  for (const timeout of ['99', '60001', '1.5', 'NaN', '', '0x100', '1e3']) {
+    const child = spawn(process.execPath, [entry], {
+      env: { ...process.env, MCP_API_TOKEN: 'test-only-token',
+        SUPABASE_URL: 'http://127.0.0.1:' + http.address().port,
+        SUPABASE_ANON_KEY: 'test-only-key', SUPABASE_MCP_ALLOWED_TABLES: 'items',
+        SUPABASE_MCP_TIMEOUT_MS: timeout },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const exit = once(child, 'exit');
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    t.after(() => child.kill());
+    for (const [id, name, args] of [
+      [1, 'supabase_query', { table: 'items', limit: 1 }],
+      [2, 'supabase_insert', { table: 'items', data: { id: 42 } }],
+    ]) {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+        params: { _meta: meta, name, arguments: args } }) + '\n');
+      const line = await lines.next();
+      assert.equal(line.done, false);
+      const response = JSON.parse(line.value);
+      assert.equal(response.id, id);
+      assert.equal(response.result?.isError, true);
+      assert.equal(response.result.content[0].text,
+        'SUPABASE_MCP_TIMEOUT_MS must be an integer from 100 to 60000');
+    }
+    child.stdin.end();
+    assert.deepEqual(await exit, [0, null]);
+  }
+  assert.equal(requests, 0);
+});
