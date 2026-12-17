@@ -394,3 +394,70 @@ test('Supabase never follows provider redirects or forwards requests outside the
   assert.deepEqual(JSON.parse(results[2].content[0].text), { rows: [{ id: 42 }], count: 1, error: null });
   assert.deepEqual(JSON.parse(results[3].content[0].text), { success: true, inserted: { id: 42 }, error: null });
 });
+
+
+test('Supabase deadline bounds header and body waits without replaying writes', { timeout: 15000 }, async t => {
+  const { createServer } = require('node:http');
+  const requests = [];
+  const timers = new Set();
+  const http = createServer(async (req, res) => {
+    for await (const _ of req) { /* synthetic fixture */ }
+    requests.push(req.method);
+    const n = requests.length;
+    if (n <= 2) {
+      // First delay headers, then delay a partial response body. Without the
+      // configured deadline both calls finish successfully, failing the test.
+      if (n === 2) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.write('[{"id":');
+      }
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        if (!res.destroyed) res.end(n === 2 ? '42}]' : '[{"id":42}]');
+      }, 1500);
+      timers.add(timer);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('[{"id":42}]');
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token',
+      SUPABASE_URL: 'http://127.0.0.1:' + http.address().port,
+      SUPABASE_ANON_KEY: 'test-only-key', SUPABASE_MCP_ALLOWED_TABLES: 'items',
+      SUPABASE_MCP_TIMEOUT_MS: '500' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(() => {
+    child.kill(); for (const timer of timers) clearTimeout(timer);
+    http.closeAllConnections(); http.close();
+  });
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const results = [];
+  for (let id = 1; id <= 4; id++) {
+    const insert = id % 2 === 0;
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+      params: { _meta: meta, name: insert ? 'supabase_insert' : 'supabase_query',
+        arguments: insert ? { table: 'items', data: { id: 42 } } : { table: 'items', limit: 1 } } }) + '\n');
+    const line = await lines.next();
+    assert.equal(line.done, false);
+    const response = JSON.parse(line.value);
+    assert.equal(response.id, id);
+    results.push(response.result);
+  }
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+  assert.deepEqual(requests, ['GET', 'POST', 'GET', 'POST']);
+  assert.deepEqual(results.map(result => result.isError), [true, true, false, false]);
+  assert.equal(results[0].content[0].text, 'Supabase query deadline exceeded');
+  assert.equal(results[1].content[0].text, 'Supabase insert deadline exceeded; write may have committed; do not retry blindly');
+  assert.deepEqual(JSON.parse(results[2].content[0].text), { rows: [{ id: 42 }], count: 1, error: null });
+  assert.deepEqual(JSON.parse(results[3].content[0].text), { success: true, inserted: { id: 42 }, error: null });
+});

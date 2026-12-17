@@ -3,6 +3,18 @@ import type { MCPTool } from '../mcp';
 
 const MAX_QUERY_LIMIT = 100;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 10_000;
+const MAX_TIMEOUT_MS = 60_000;
+
+function providerDeadline(): AbortSignal {
+  const raw = process.env.SUPABASE_MCP_TIMEOUT_MS;
+  const ms = raw === undefined ? DEFAULT_TIMEOUT_MS : Number(raw);
+  if (!Number.isInteger(ms) || ms < 100 || ms > MAX_TIMEOUT_MS) {
+    throw new Error('SUPABASE_MCP_TIMEOUT_MS must be an integer from 100 to 60000');
+  }
+  // One signal covers connection, headers and the entire decoded response.
+  return AbortSignal.timeout(ms);
+}
 
 // Count decoded bytes from fetch, not Content-Length (which may be absent or
 // describe compressed wire bytes). Cancel on overflow before decoding or parsing.
@@ -84,7 +96,7 @@ export const supabaseQueryTool: MCPTool = {
     rows: z.array(z.unknown()),
     count: z.number(),
     error: z.string().nullable(),
-    failureCode: z.enum(['response_too_large', 'redirect_blocked']).optional(),
+    failureCode: z.enum(['response_too_large', 'redirect_blocked', 'query_timeout']).optional(),
   }),
   handler: async (raw) => {
     const input = supabaseQueryToolInputSchema.parse(raw);
@@ -98,28 +110,35 @@ export const supabaseQueryTool: MCPTool = {
       endpoint.searchParams.set(column, value === null ? 'is.null' : `eq.${String(value)}`);
     }
 
-    const response = await fetch(endpoint, {
-      // Never follow a redirect beyond the configured provider endpoint.
-      redirect: 'manual',
-      headers: {
-        apikey: anonKey,
-        Authorization: `Bearer ${anonKey}`,
-      },
-    });
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel().catch(() => {});
-      return { rows: [], count: 0, error: 'Supabase provider redirect refused', failureCode: 'redirect_blocked' };
+    const signal = providerDeadline();
+    try {
+      const response = await fetch(endpoint, {
+        // Never follow a redirect beyond the configured provider endpoint.
+        redirect: 'manual',
+        signal,
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${anonKey}`,
+        },
+      });
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => {});
+        return { rows: [], count: 0, error: 'Supabase provider redirect refused', failureCode: 'redirect_blocked' };
+      }
+      const body = await boundedResponseText(response);
+      if (body === null) return { rows: [], count: 0, error: 'Supabase response exceeds 1 MiB', failureCode: 'response_too_large' };
+      if (!response.ok) return { rows: [], count: 0, error: body };
+      const rows: unknown = JSON.parse(body);
+      // Validate actual returned rows against the requested bound, not just the URL.
+      if (!Array.isArray(rows) || rows.length > input.limit ||
+          rows.some((row) => row === null || typeof row !== 'object' || Array.isArray(row))) {
+        return { rows: [], count: 0, error: 'Supabase query response violates bounded row contract' };
+      }
+      return { rows, count: rows.length, error: null };
+    } catch (error) {
+      if (!signal.aborted) throw error;
+      return { rows: [], count: 0, error: 'Supabase query deadline exceeded', failureCode: 'query_timeout' };
     }
-    const body = await boundedResponseText(response);
-    if (body === null) return { rows: [], count: 0, error: 'Supabase response exceeds 1 MiB', failureCode: 'response_too_large' };
-    if (!response.ok) return { rows: [], count: 0, error: body };
-    const rows: unknown = JSON.parse(body);
-    // Validate actual returned rows against the requested bound, not just the URL.
-    if (!Array.isArray(rows) || rows.length > input.limit ||
-        rows.some((row) => row === null || typeof row !== 'object' || Array.isArray(row))) {
-      return { rows: [], count: 0, error: 'Supabase query response violates bounded row contract' };
-    }
-    return { rows, count: rows.length, error: null };
   },
 };
 
@@ -136,39 +155,46 @@ export const supabaseInsertTool: MCPTool = {
     success: z.boolean(),
     inserted: z.unknown().nullable(),
     error: z.string().nullable(),
-    failureCode: z.enum(['insert_ack_too_large', 'insert_redirect_blocked']).optional(),
+    failureCode: z.enum(['insert_ack_too_large', 'insert_redirect_blocked', 'insert_timeout']).optional(),
   }),
   handler: async (raw) => {
     const input = supabaseInsertToolInputSchema.parse(raw);
     requireApprovedTable(input.table);
     const { url, anonKey } = getSupabaseConfig();
-    const response = await fetch(restUrl(url, input.table), {
-      // Following a 307/308 could replay this mutation at another endpoint.
-      redirect: 'manual',
-      method: 'POST',
-      headers: {
-        apikey: anonKey,
-        Authorization: `Bearer ${anonKey}`,
-        'Content-Type': 'application/json',
-        Prefer: 'return=representation',
-      },
-      body: JSON.stringify(input.data),
-    });
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel().catch(() => {});
-      return { success: false, inserted: null, error: 'Supabase insert redirect refused; write may have committed; do not retry blindly', failureCode: 'insert_redirect_blocked' };
+    const signal = providerDeadline();
+    try {
+      const response = await fetch(restUrl(url, input.table), {
+        // Following a 307/308 could replay this mutation at another endpoint.
+        redirect: 'manual',
+        signal,
+        method: 'POST',
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${anonKey}`,
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify(input.data),
+      });
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => {});
+        return { success: false, inserted: null, error: 'Supabase insert redirect refused; write may have committed; do not retry blindly', failureCode: 'insert_redirect_blocked' };
+      }
+      const body = await boundedResponseText(response);
+      if (body === null) return { success: false, inserted: null, error: 'Supabase insert acknowledgment exceeds 1 MiB; write may have committed; do not retry blindly',
+        failureCode: 'insert_ack_too_large' };
+      if (!response.ok) return { success: false, inserted: null, error: body };
+      const inserted: unknown = JSON.parse(body);
+      // A 2xx alone is not confirmation of the requested single-row write.
+      // Do not replay: the provider may already have committed the mutation.
+      if (!Array.isArray(inserted) || inserted.length !== 1 ||
+          inserted[0] === null || typeof inserted[0] !== 'object' || Array.isArray(inserted[0])) {
+        return { success: false, inserted: null, error: 'Supabase insert acknowledgment not confirmed' };
+      }
+      return { success: true, inserted: inserted[0], error: null };
+    } catch (error) {
+      if (!signal.aborted) throw error;
+      return { success: false, inserted: null, error: 'Supabase insert deadline exceeded; write may have committed; do not retry blindly', failureCode: 'insert_timeout' };
     }
-    const body = await boundedResponseText(response);
-    if (body === null) return { success: false, inserted: null, error: 'Supabase insert acknowledgment exceeds 1 MiB; write may have committed; do not retry blindly',
-      failureCode: 'insert_ack_too_large' };
-    if (!response.ok) return { success: false, inserted: null, error: body };
-    const inserted: unknown = JSON.parse(body);
-    // A 2xx alone is not confirmation of the requested single-row write.
-    // Do not replay: the provider may already have committed the mutation.
-    if (!Array.isArray(inserted) || inserted.length !== 1 ||
-        inserted[0] === null || typeof inserted[0] !== 'object' || Array.isArray(inserted[0])) {
-      return { success: false, inserted: null, error: 'Supabase insert acknowledgment not confirmed' };
-    }
-    return { success: true, inserted: inserted[0], error: null };
   },
 };
