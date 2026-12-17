@@ -571,3 +571,60 @@ test('Unsafe Supabase provider URLs fail before any provider request', { timeout
   }
   assert.equal(requests, 0);
 });
+
+
+test('Supabase literal IPv6 loopback supports query and insert through compiled MCP', { timeout: 15000 }, async t => {
+  const { createServer } = require('node:http');
+  const requests = [];
+  const http = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push({ method: req.method, url: req.url, apikey: req.headers.apikey,
+      authorization: req.headers.authorization, prefer: req.headers.prefer, body });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('[{"id":42}]');
+  });
+  t.after(() => { http.closeAllConnections(); http.close(); });
+  http.listen(0, '::1');
+  await once(http, 'listening');
+  const port = http.address().port;
+  for (const host of ['[::1]', '[0:0:0:0:0:0:0:1]']) {
+    const url = 'http://' + host + ':' + port;
+    assert.equal(new URL(url).hostname, '[::1]');
+    const child = spawn(process.execPath, [entry], {
+      env: { ...process.env, MCP_API_TOKEN: 'test-only-token',
+        SUPABASE_URL: url, SUPABASE_ANON_KEY: 'test-only-key',
+        SUPABASE_MCP_ALLOWED_TABLES: 'items', SUPABASE_MCP_TIMEOUT_MS: '2000' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const exit = once(child, 'exit');
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    t.after(() => child.kill());
+    const meta = {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': {},
+    };
+    for (const [id, name, args, expected] of [
+      [1, 'supabase_query', { table: 'items', limit: 1 }, { rows: [{ id: 42 }], count: 1, error: null }],
+      [2, 'supabase_insert', { table: 'items', data: { id: 42 } }, { success: true, inserted: { id: 42 }, error: null }],
+    ]) {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+        params: { _meta: meta, name, arguments: args } }) + '\n');
+      const line = await lines.next();
+      assert.equal(line.done, false);
+      const response = JSON.parse(line.value);
+      assert.equal(response.id, id);
+      assert.equal(response.result?.isError, false);
+      assert.deepEqual(JSON.parse(response.result.content[0].text), expected);
+    }
+    child.stdin.end();
+    assert.deepEqual(await exit, [0, null]);
+  }
+  assert.deepEqual(requests, Array.from({ length: 4 }, (_, i) => ({
+    method: i % 2 === 0 ? 'GET' : 'POST',
+    url: i % 2 === 0 ? '/rest/v1/items?select=*&limit=1' : '/rest/v1/items',
+    apikey: 'test-only-key', authorization: 'Bearer test-only-key',
+    prefer: i % 2 === 0 ? undefined : 'return=representation',
+    body: i % 2 === 0 ? '' : '{"id":42}',
+  })));
+});
