@@ -41,7 +41,7 @@ node dist/stdio/stdio.js
 
 ## Local MCP client configuration
 
-Configure your MCP host to launch `node` with the absolute path to `dist/stdio/stdio.js` as its argument. Supply `MCP_API_TOKEN`, a narrowly scoped `MCP_READ_ROOT`, and only the existing provider credentials necessary for the tools you intend to use. Do not expose this process via a public network listener. The host must be trusted to own stdin/stdout and its environment. stdout is reserved for newline-delimited JSON-RPC; diagnostics go to stderr. The transport supports initialize, initialized notification, ping, tools/list and tools/call. It is serial and accepts frames up to 1 MiB; cancellation and network transports are not implemented. `npm test` exercises the built child process with a real local file and failure cases.
+Configure your MCP host to launch `node` with the absolute path to `dist/stdio/stdio.js` as its argument. Supply `MCP_API_TOKEN`, a narrowly scoped `MCP_READ_ROOT`, and only the existing provider credentials necessary for the tools you intend to use. Do not expose this process via a public network listener. The host must be trusted to own stdin/stdout and its environment. stdout is reserved for newline-delimited JSON-RPC; diagnostics go to stderr. The transport supports legacy initialization, ping, tools/list and tools/call, and MCP 2026-07-28 stateless server/discover, tools/list and tools/call with per-request metadata. The modern tool-only subset does not advertise optional extensions. It is serial and accepts frames up to 1 MiB; cancellation and network transports are not implemented. `npm test` exercises the built child process with a real local file and failure cases.
 
 ## Tool Categories
 

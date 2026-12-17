@@ -3,6 +3,11 @@ import { MCPServer } from './mcp';
 
 const MAX_FRAME_BYTES = 1024 * 1024;
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const MODERN_VERSION = '2026-07-28';
+const VERSION_KEY = 'io.modelcontextprotocol/protocolVersion';
+const INFO_KEY = 'io.modelcontextprotocol/clientInfo';
+const CAPABILITIES_KEY = 'io.modelcontextprotocol/clientCapabilities';
+const SERVER_INFO = { name: 'mermicorn-mcp-hub', version: '1.0.0' };
 type Id = string | number;
 type Obj = Record<string, unknown>;
 const object = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -36,24 +41,47 @@ async function run(): Promise<void> {
     if (typeof id !== 'string' && (typeof id !== 'number' || !Number.isFinite(id))) {
       return error(null, -32600, 'Invalid Request');
     }
-    const result = (value: Obj) => send({ jsonrpc: '2.0', id, result: value });
     if (params !== undefined && !object(params)) return error(id, -32602, 'Invalid params');
+    const meta = object(params) ? params._meta : undefined;
+    const modern = message.method === 'server/discover' || (object(meta) && VERSION_KEY in meta);
+    if (modern) {
+      if (!object(meta) || typeof meta[VERSION_KEY] !== 'string') {
+        return error(id, -32602, 'Missing protocol version');
+      }
+      if (meta[VERSION_KEY] !== MODERN_VERSION) {
+        return send({ jsonrpc: '2.0', id, error: {
+          code: -32022, message: 'Unsupported protocol version',
+          data: { supported: [MODERN_VERSION], requested: meta[VERSION_KEY] },
+        } });
+      }
+      const info = meta[INFO_KEY];
+      if ((info !== undefined && (!object(info) || typeof info.name !== 'string' || typeof info.version !== 'string')) ||
+          !object(meta[CAPABILITIES_KEY])) {
+        return error(id, -32602, 'Invalid client metadata');
+      }
+    }
+    const result = (value: Obj) => send({ jsonrpc: '2.0', id,
+      result: modern ? { ...value, resultType: 'complete',
+        _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } } : value });
+    if (message.method === 'server/discover') {
+      return result({ supportedVersions: [MODERN_VERSION], capabilities: { tools: {} },
+        ttlMs: 0, cacheScope: 'private' });
+    }
     if (message.method === 'initialize') {
-      if (phase !== 'new' || !object(params) || typeof params.protocolVersion !== 'string' ||
+      if (modern || phase !== 'new' || !object(params) || typeof params.protocolVersion !== 'string' ||
           !object(params.capabilities) || !object(params.clientInfo)) {
         return error(id, -32602, 'Invalid initialization');
       }
       const version = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS[0];
       phase = 'initializing';
       return result({ protocolVersion: version, capabilities: { tools: {} },
-        serverInfo: { name: 'mermicorn-mcp-hub', version: '1.0.0' } });
+        serverInfo: SERVER_INFO });
     }
-    // Explicit legacy signal for modern SDK auto-negotiation probes.
-    if (message.method === 'server/discover') return error(id, -32601, 'Method not found');
-    if (message.method === 'ping') return result({});
-    if (phase !== 'ready') return error(id, -32002, 'Server not initialized');
+    if (!modern && message.method === 'ping') return result({});
+    if (!modern && phase !== 'ready') return error(id, -32002, 'Server not initialized');
     try {
-      if (message.method === 'tools/list') return result({ tools: server.describeTools() });
+      if (message.method === 'tools/list') return result({ tools: server.describeTools(),
+        ...(modern ? { ttlMs: 0, cacheScope: 'private' } : {}) });
       if (message.method === 'tools/call') {
         if (!object(params) || typeof params.name !== 'string' ||
             (params.arguments !== undefined && !object(params.arguments))) {

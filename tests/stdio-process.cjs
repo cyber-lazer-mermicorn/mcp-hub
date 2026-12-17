@@ -101,3 +101,56 @@ test('stdio assembles fragmented UTF-8 and rejects a truncated final frame', { t
   child.stdin.end('{"jsonrpc":');
   assert.deepEqual(await exit, [1, null]);
 });
+
+test('modern stateless requests require valid metadata on each call', { timeout: 15000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'mcp-modern-'));
+  writeFileSync(join(root, 'sample.txt'), 'modern direct call');
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token', MCP_READ_ROOT: root },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(() => { child.kill(); rmSync(root, { recursive: true, force: true }); });
+  let id = 0;
+  const rpc = async (method, params) => {
+    const expected = ++id;
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: expected, method, params }) + '\n');
+    const line = await lines.next();
+    assert.equal(line.done, false);
+    const value = JSON.parse(line.value);
+    assert.equal(value.id, expected);
+    return value;
+  };
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientInfo': { name: 'raw-modern-test', version: '1' },
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const good = await rpc('tools/call', { _meta: meta, name: 'read_file', arguments: { path: 'sample.txt' } });
+  assert.equal(good.result.resultType, 'complete');
+  assert.equal(JSON.parse(good.result.content[0].text).content, 'modern direct call');
+  assert.equal((await rpc('tools/list')).error.code, -32002);
+  assert.equal((await rpc('tools/list', { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } })).error.code, -32602);
+  const unsupported = await rpc('tools/list', { _meta: { ...meta, 'io.modelcontextprotocol/protocolVersion': '1900-01-01' } });
+  assert.equal(unsupported.error.code, -32022);
+  assert.deepEqual(unsupported.error.data.supported, ['2026-07-28']);
+  const discovery = (await rpc('server/discover', { _meta: meta })).result;
+  assert.equal(discovery.resultType, 'complete');
+  assert.deepEqual(discovery.supportedVersions, ['2026-07-28']);
+  assert.equal(discovery._meta['io.modelcontextprotocol/serverInfo'].name, 'mermicorn-mcp-hub');
+  const listed = (await rpc('tools/list', { _meta: meta })).result;
+  assert.equal(listed.resultType, 'complete');
+  assert.equal(listed.tools.length, 9);
+  assert.equal(listed._meta['io.modelcontextprotocol/serverInfo'].name, 'mermicorn-mcp-hub');
+  const anonymous = await rpc('tools/list', { _meta: {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  } });
+  assert.equal(anonymous.result.tools.length, 9);
+  const denied = (await rpc('tools/call', { _meta: meta, name: 'read_file', arguments: { path: '../outside' } })).result;
+  assert.equal(denied.isError, true);
+  assert.equal(denied.resultType, 'complete');
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+});
