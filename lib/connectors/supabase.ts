@@ -84,7 +84,7 @@ export const supabaseQueryTool: MCPTool = {
     rows: z.array(z.unknown()),
     count: z.number(),
     error: z.string().nullable(),
-    failureCode: z.literal('response_too_large').optional(),
+    failureCode: z.enum(['response_too_large', 'redirect_blocked']).optional(),
   }),
   handler: async (raw) => {
     const input = supabaseQueryToolInputSchema.parse(raw);
@@ -99,11 +99,17 @@ export const supabaseQueryTool: MCPTool = {
     }
 
     const response = await fetch(endpoint, {
+      // Never follow a redirect beyond the configured provider endpoint.
+      redirect: 'manual',
       headers: {
         apikey: anonKey,
         Authorization: `Bearer ${anonKey}`,
       },
     });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => {});
+      return { rows: [], count: 0, error: 'Supabase provider redirect refused', failureCode: 'redirect_blocked' };
+    }
     const body = await boundedResponseText(response);
     if (body === null) return { rows: [], count: 0, error: 'Supabase response exceeds 1 MiB', failureCode: 'response_too_large' };
     if (!response.ok) return { rows: [], count: 0, error: body };
@@ -130,13 +136,15 @@ export const supabaseInsertTool: MCPTool = {
     success: z.boolean(),
     inserted: z.unknown().nullable(),
     error: z.string().nullable(),
-    failureCode: z.literal('insert_ack_too_large').optional(),
+    failureCode: z.enum(['insert_ack_too_large', 'insert_redirect_blocked']).optional(),
   }),
   handler: async (raw) => {
     const input = supabaseInsertToolInputSchema.parse(raw);
     requireApprovedTable(input.table);
     const { url, anonKey } = getSupabaseConfig();
     const response = await fetch(restUrl(url, input.table), {
+      // Following a 307/308 could replay this mutation at another endpoint.
+      redirect: 'manual',
       method: 'POST',
       headers: {
         apikey: anonKey,
@@ -146,6 +154,10 @@ export const supabaseInsertTool: MCPTool = {
       },
       body: JSON.stringify(input.data),
     });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => {});
+      return { success: false, inserted: null, error: 'Supabase insert redirect refused; write may have committed; do not retry blindly', failureCode: 'insert_redirect_blocked' };
+    }
     const body = await boundedResponseText(response);
     if (body === null) return { success: false, inserted: null, error: 'Supabase insert acknowledgment exceeds 1 MiB; write may have committed; do not retry blindly',
       failureCode: 'insert_ack_too_large' };
