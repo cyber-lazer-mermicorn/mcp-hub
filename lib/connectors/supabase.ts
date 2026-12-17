@@ -6,11 +6,14 @@ const MAX_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 60_000;
 
-function providerDeadline(): AbortSignal {
+const INVALID_TIMEOUT = 'SUPABASE_MCP_TIMEOUT_MS must be an integer from 100 to 60000';
+
+function providerDeadline(): AbortSignal | null {
   const raw = process.env.SUPABASE_MCP_TIMEOUT_MS;
+  if (raw !== undefined && !/^[0-9]+$/.test(raw)) return null;
   const ms = raw === undefined ? DEFAULT_TIMEOUT_MS : Number(raw);
   if (!Number.isInteger(ms) || ms < 100 || ms > MAX_TIMEOUT_MS) {
-    throw new Error('SUPABASE_MCP_TIMEOUT_MS must be an integer from 100 to 60000');
+    return null;
   }
   // One signal covers connection, headers and the entire decoded response.
   return AbortSignal.timeout(ms);
@@ -96,7 +99,7 @@ export const supabaseQueryTool: MCPTool = {
     rows: z.array(z.unknown()),
     count: z.number(),
     error: z.string().nullable(),
-    failureCode: z.enum(['response_too_large', 'redirect_blocked', 'query_timeout']).optional(),
+    failureCode: z.enum(['response_too_large', 'redirect_blocked', 'query_timeout', 'invalid_timeout_config']).optional(),
   }),
   handler: async (raw) => {
     const input = supabaseQueryToolInputSchema.parse(raw);
@@ -111,6 +114,7 @@ export const supabaseQueryTool: MCPTool = {
     }
 
     const signal = providerDeadline();
+    if (signal === null) return { rows: [], count: 0, error: INVALID_TIMEOUT, failureCode: 'invalid_timeout_config' };
     try {
       const response = await fetch(endpoint, {
         // Never follow a redirect beyond the configured provider endpoint.
@@ -155,13 +159,14 @@ export const supabaseInsertTool: MCPTool = {
     success: z.boolean(),
     inserted: z.unknown().nullable(),
     error: z.string().nullable(),
-    failureCode: z.enum(['insert_ack_too_large', 'insert_redirect_blocked', 'insert_timeout']).optional(),
+    failureCode: z.enum(['insert_ack_too_large', 'insert_redirect_blocked', 'insert_timeout', 'invalid_timeout_config']).optional(),
   }),
   handler: async (raw) => {
     const input = supabaseInsertToolInputSchema.parse(raw);
     requireApprovedTable(input.table);
     const { url, anonKey } = getSupabaseConfig();
     const signal = providerDeadline();
+    if (signal === null) return { success: false, inserted: null, error: INVALID_TIMEOUT, failureCode: 'invalid_timeout_config' };
     try {
       const response = await fetch(restUrl(url, input.table), {
         // Following a 307/308 could replay this mutation at another endpoint.
