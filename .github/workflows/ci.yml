@@ -24,8 +24,9 @@ jobs:
         run: |
           sdk_dir="$(mktemp -d)"
           trap 'rm -rf "$sdk_dir"' EXIT
-          printf '{"private":true}\n' > "$sdk_dir/package.json"
-          npm install --prefix "$sdk_dir" --ignore-scripts --save-exact @modelcontextprotocol/client@2.5.0
+          cp tests/sdk-fixture/package.json tests/sdk-fixture/package-lock.json "$sdk_dir/"
+          npm ci --prefix "$sdk_dir" --ignore-scripts
+          cmp tests/sdk-fixture/package-lock.json "$sdk_dir/package-lock.json"
           npm --prefix "$sdk_dir" audit --audit-level=low
           npm --prefix "$sdk_dir" ls @modelcontextprotocol/client
           cp tests/sdk-consumer.mjs "$sdk_dir/"
