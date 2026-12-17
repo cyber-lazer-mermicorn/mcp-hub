@@ -257,3 +257,72 @@ test('Supabase SELECT accepts only bounded arrays of rows', { timeout: 15000 }, 
     rows: [{ id: 42 }, { id: 43 }], count: 2, error: null,
   });
 });
+
+test('Supabase response byte cap applies before parsing to both success and error bodies', { timeout: 20000 }, async t => {
+  const { createServer } = require('node:http');
+  const { gzipSync } = require('node:zlib');
+  const cap = 1024 * 1024;
+  const exact = '[{"id":42,"padding":"' + 'x'.repeat(cap - Buffer.byteLength('[{"id":42,"padding":""}]')) + '"}]';
+  assert.equal(Buffer.byteLength(exact), cap);
+  const over = exact + ' ';
+  const replies = [
+    { status: 200, body: over },
+    { status: 201, body: over, gzip: true },
+    { status: 400, body: over },
+    { status: 200, body: exact },
+    { status: 201, body: '[{"id":42}]' },
+    { status: 200, body: exact, gzip: true },
+    { status: 400, body: 'private-provider-body' },
+  ];
+  const requests = [];
+  const http = createServer(async (req, res) => {
+    for await (const _ of req) { /* consume request */ }
+    requests.push(req.method);
+    const reply = replies[requests.length - 1];
+    if (!reply) { res.writeHead(500); res.end(); return; }
+    res.writeHead(reply.status, { 'Content-Type': 'application/json',
+      ...(reply.gzip ? { 'Content-Encoding': 'gzip' } : {}) });
+    // No Content-Length: the decoded stream must enforce its own bound.
+    if (reply.gzip) res.end(gzipSync(reply.body));
+    else { res.write(reply.body.slice(0, 65536)); res.end(reply.body.slice(65536)); }
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token',
+      SUPABASE_URL: 'http://127.0.0.1:' + http.address().port,
+      SUPABASE_ANON_KEY: 'test-only-key', SUPABASE_MCP_ALLOWED_TABLES: 'items' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(() => { child.kill(); http.closeAllConnections(); http.close(); });
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const results = [];
+  for (let id = 1; id <= replies.length; id++) {
+    const insert = id === 2 || id === 5;
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+      params: { _meta: meta, name: insert ? 'supabase_insert' : 'supabase_query',
+        arguments: insert ? { table: 'items', data: { id: 42 } } : { table: 'items', limit: 1 } } }) + '\n');
+    const line = await lines.next();
+    assert.equal(line.done, false);
+    const response = JSON.parse(line.value);
+    assert.equal(response.id, id);
+    results.push(response.result);
+  }
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+  assert.deepEqual(requests, ['GET', 'POST', 'GET', 'GET', 'POST', 'GET', 'GET']);
+  assert.deepEqual(results.map(result => result.isError), [true, true, true, false, false, false, true]);
+  assert.equal(results[0].content[0].text, 'Supabase response exceeds 1 MiB');
+  assert.equal(results[1].content[0].text, 'Supabase insert acknowledgment exceeds 1 MiB; write may have committed; do not retry blindly');
+  assert.equal(results[2].content[0].text, 'Supabase response exceeds 1 MiB');
+  assert.equal(results[6].content[0].text, 'Tool execution failed');
+  assert.deepEqual(JSON.parse(results[5].content[0].text), JSON.parse(results[3].content[0].text));
+  assert.equal(JSON.parse(results[3].content[0].text).rows[0].padding.length,
+    cap - Buffer.byteLength('[{"id":42,"padding":""}]'));
+  assert.deepEqual(JSON.parse(results[4].content[0].text), { success: true, inserted: { id: 42 }, error: null });
+});

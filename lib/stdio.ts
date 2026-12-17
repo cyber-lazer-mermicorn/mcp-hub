@@ -91,7 +91,15 @@ async function run(): Promise<void> {
         const response = await server.handle({ tool: params.name, input: params.arguments ?? {}, authorization: token });
         // Preserve the failure status, but do not forward raw provider errors
         // or error bodies across the transport (they may contain sensitive data).
-        const text = response.success ? JSON.stringify(response.data) : 'Tool execution failed';
+        // Only connector-authored, schema-validated codes map to fixed public messages.
+        // Never expose an arbitrary provider response or exception.
+        const failureCode = object(response.data) ? response.data.failureCode : undefined;
+        const text = response.success ? JSON.stringify(response.data) :
+          params.name === 'supabase_query' && failureCode === 'response_too_large' ?
+            'Supabase response exceeds 1 MiB' :
+          params.name === 'supabase_insert' && failureCode === 'insert_ack_too_large' ?
+            'Supabase insert acknowledgment exceeds 1 MiB; write may have committed; do not retry blindly' :
+            'Tool execution failed';
         return result({ content: [{ type: 'text', text }], isError: !response.success });
       }
       return error(id, -32601, 'Method not found');
