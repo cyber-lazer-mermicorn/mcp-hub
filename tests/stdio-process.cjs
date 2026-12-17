@@ -342,10 +342,11 @@ test('Supabase never follows provider redirects or forwards requests outside the
   const requests = [];
   const http = createServer(async (req, res) => {
     for await (const _ of req) { /* consume request */ }
-    requests.push(req.method);
-    if (requests.length <= 2) {
-      res.writeHead(requests.length === 1 ? 302 : 307, {
-        Location: 'http://127.0.0.1:' + sink.address().port + '/unapproved',
+    requests.push({ method: req.method, url: req.url, apikey: req.headers.apikey,
+      authorization: req.headers.authorization, prefer: req.headers.prefer });
+    if (requests.length <= 4) {
+      res.writeHead([302, 307, 301, 308][requests.length - 1], {
+        Location: 'http://127.0.0.1:' + sink.address().port + '/unapproved?token=synthetic-location-token',
       });
       res.end('private-provider-body');
     } else {
@@ -362,6 +363,8 @@ test('Supabase never follows provider redirects or forwards requests outside the
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const exit = once(child, 'exit');
+  let diagnostics = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { diagnostics += chunk; });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   t.after(() => {
     child.kill();
@@ -373,7 +376,7 @@ test('Supabase never follows provider redirects or forwards requests outside the
     'io.modelcontextprotocol/clientCapabilities': {},
   };
   const results = [];
-  for (let id = 1; id <= 4; id++) {
+  for (let id = 1; id <= 6; id++) {
     const insert = id % 2 === 0;
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
       params: { _meta: meta, name: insert ? 'supabase_insert' : 'supabase_query',
@@ -386,13 +389,25 @@ test('Supabase never follows provider redirects or forwards requests outside the
   }
   child.stdin.end();
   assert.deepEqual(await exit, [0, null]);
-  assert.deepEqual(requests, ['GET', 'POST', 'GET', 'POST']);
+  assert.deepEqual(requests, Array.from({ length: 6 }, (_, i) => ({
+    method: i % 2 === 0 ? 'GET' : 'POST',
+    url: i % 2 === 0 ? '/rest/v1/items?select=*&limit=1' : '/rest/v1/items',
+    apikey: 'test-only-key', authorization: 'Bearer test-only-key',
+    prefer: i % 2 === 0 ? undefined : 'return=representation',
+  })));
+  for (const status of [302, 307, 301, 308]) {
+    assert.ok(diagnostics.includes('status=' + status + ' location_origin=different'));
+  }
+  assert.ok(!diagnostics.includes('synthetic-location-token'));
+  assert.ok(!diagnostics.includes('test-only-key'));
   assert.deepEqual(redirected, []);
-  assert.deepEqual(results.map(result => result.isError), [true, true, false, false]);
+  assert.deepEqual(results.map(result => result.isError), [true, true, true, true, false, false]);
   assert.equal(results[0].content[0].text, 'Supabase provider redirect refused');
   assert.equal(results[1].content[0].text, 'Supabase insert redirect refused; write may have committed; do not retry blindly');
-  assert.deepEqual(JSON.parse(results[2].content[0].text), { rows: [{ id: 42 }], count: 1, error: null });
-  assert.deepEqual(JSON.parse(results[3].content[0].text), { success: true, inserted: { id: 42 }, error: null });
+  assert.equal(results[2].content[0].text, 'Supabase provider redirect refused');
+  assert.equal(results[3].content[0].text, 'Supabase insert redirect refused; write may have committed; do not retry blindly');
+  assert.deepEqual(JSON.parse(results[4].content[0].text), { rows: [{ id: 42 }], count: 1, error: null });
+  assert.deepEqual(JSON.parse(results[5].content[0].text), { success: true, inserted: { id: 42 }, error: null });
 });
 
 
@@ -502,6 +517,54 @@ test('Invalid Supabase deadline configuration fails explicitly without contactin
       assert.equal(response.result?.isError, true);
       assert.equal(response.result.content[0].text,
         'SUPABASE_MCP_TIMEOUT_MS must be an integer from 100 to 60000');
+    }
+    child.stdin.end();
+    assert.deepEqual(await exit, [0, null]);
+  }
+  assert.equal(requests, 0);
+});
+
+
+test('Unsafe Supabase provider URLs fail before any provider request', { timeout: 20000 }, async t => {
+  const { createServer } = require('node:http');
+  let requests = 0;
+  const http = createServer((req, res) => {
+    requests++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('[{"id":42}]');
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  t.after(() => { http.closeAllConnections(); http.close(); });
+  const port = http.address().port;
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  for (const url of ['http://0.0.0.0:' + port, 'http://user:synthetic-password@127.0.0.1:' + port,
+    'ftp://127.0.0.1:' + port, 'not a URL']) {
+    const child = spawn(process.execPath, [entry], {
+      env: { ...process.env, MCP_API_TOKEN: 'test-only-token',
+        SUPABASE_URL: url, SUPABASE_ANON_KEY: 'test-only-key',
+        SUPABASE_MCP_ALLOWED_TABLES: 'items', SUPABASE_MCP_TIMEOUT_MS: '500' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const exit = once(child, 'exit');
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    t.after(() => child.kill());
+    for (const [id, name, args] of [
+      [1, 'supabase_query', { table: 'items', limit: 1 }],
+      [2, 'supabase_insert', { table: 'items', data: { id: 42 } }],
+    ]) {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+        params: { _meta: meta, name, arguments: args } }) + '\n');
+      const line = await lines.next();
+      assert.equal(line.done, false);
+      const response = JSON.parse(line.value);
+      assert.equal(response.id, id);
+      assert.equal(response.result?.isError, true);
+      assert.equal(response.result.content[0].text,
+        'SUPABASE_URL must use HTTPS or literal loopback HTTP and must not contain user credentials');
     }
     child.stdin.end();
     assert.deepEqual(await exit, [0, null]);
