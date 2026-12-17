@@ -142,6 +142,12 @@ test('modern stateless requests require valid metadata on each call', { timeout:
   const listed = (await rpc('tools/list', { _meta: meta })).result;
   assert.equal(listed.resultType, 'complete');
   assert.equal(listed.tools.length, 9);
+  assert.equal(listed._meta['io.modelcontextprotocol/serverInfo'].name, 'mermicorn-mcp-hub');
+  const anonymous = await rpc('tools/list', { _meta: {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  } });
+  assert.equal(anonymous.result.tools.length, 9);
   const denied = (await rpc('tools/call', { _meta: meta, name: 'read_file', arguments: { path: '../outside' } })).result;
   assert.equal(denied.isError, true);
   assert.equal(denied.resultType, 'complete');
