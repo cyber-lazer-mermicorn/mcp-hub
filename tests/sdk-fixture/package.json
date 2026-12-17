@@ -1,0 +1,8 @@
+{
+  "name": "mcp-hub-sdk-consumer-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.5.0"
+  }
+}
