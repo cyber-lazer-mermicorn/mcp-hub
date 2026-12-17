@@ -2,6 +2,32 @@ import { z } from 'zod';
 import type { MCPTool } from '../mcp';
 
 const MAX_QUERY_LIMIT = 100;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+
+// Count decoded bytes from fetch, not Content-Length (which may be absent or
+// describe compressed wire bytes). Cancel on overflow before decoding or parsing.
+async function boundedResponseText(response: Response): Promise<string | null> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const buffer = Buffer.allocUnsafe(MAX_RESPONSE_BYTES);
+  let used = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return new TextDecoder().decode(buffer.subarray(0, used));
+      if (value.byteLength > MAX_RESPONSE_BYTES - used) {
+        // A deterministic oversized reply is not a reason to replay a request.
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      buffer.set(value, used);
+      used += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const selectExpression = /^[A-Za-z0-9_.*,()\s]+$/;
 
@@ -77,8 +103,10 @@ export const supabaseQueryTool: MCPTool = {
         Authorization: `Bearer ${anonKey}`,
       },
     });
-    if (!response.ok) return { rows: [], count: 0, error: await response.text() };
-    const rows: unknown = await response.json();
+    const body = await boundedResponseText(response);
+    if (body === null) return { rows: [], count: 0, error: 'Supabase response exceeds 1 MiB' };
+    if (!response.ok) return { rows: [], count: 0, error: body };
+    const rows: unknown = JSON.parse(body);
     // Validate actual returned rows against the requested bound, not just the URL.
     if (!Array.isArray(rows) || rows.length > input.limit ||
         rows.some((row) => row === null || typeof row !== 'object' || Array.isArray(row))) {
@@ -116,8 +144,10 @@ export const supabaseInsertTool: MCPTool = {
       },
       body: JSON.stringify(input.data),
     });
-    if (!response.ok) return { success: false, inserted: null, error: await response.text() };
-    const inserted: unknown = await response.json();
+    const body = await boundedResponseText(response);
+    if (body === null) return { success: false, inserted: null, error: 'Supabase insert acknowledgment exceeds 1 MiB' };
+    if (!response.ok) return { success: false, inserted: null, error: body };
+    const inserted: unknown = JSON.parse(body);
     // A 2xx alone is not confirmation of the requested single-row write.
     // Do not replay: the provider may already have committed the mutation.
     if (!Array.isArray(inserted) || inserted.length !== 1 ||
