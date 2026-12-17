@@ -22,7 +22,7 @@ for (const mode of ['legacy', 'auto']) {
     });
     try {
       await client.connect(transport);
-      assert.equal(client.getProtocolEra(), 'legacy');
+      assert.equal(client.getProtocolEra(), mode === 'legacy' ? 'legacy' : 'modern');
       assert.equal(client.getServerVersion().name, 'mermicorn-mcp-hub');
       const { tools } = await client.listTools();
       assert.equal(tools.length, 9);
