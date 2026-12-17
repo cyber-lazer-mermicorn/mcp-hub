@@ -99,6 +99,10 @@ async function run(): Promise<void> {
             'Supabase response exceeds 1 MiB' :
           params.name === 'supabase_insert' && failureCode === 'insert_ack_too_large' ?
             'Supabase insert acknowledgment exceeds 1 MiB; write may have committed; do not retry blindly' :
+          params.name === 'supabase_query' && failureCode === 'redirect_blocked' ?
+            'Supabase provider redirect refused' :
+          params.name === 'supabase_insert' && failureCode === 'insert_redirect_blocked' ?
+            'Supabase insert redirect refused; write may have committed; do not retry blindly' :
             'Tool execution failed';
         return result({ content: [{ type: 'text', text }], isError: !response.success });
       }
