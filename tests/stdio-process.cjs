@@ -326,3 +326,71 @@ test('Supabase response byte cap applies before parsing to both success and erro
     cap - Buffer.byteLength('[{"id":42,"padding":""}]'));
   assert.deepEqual(JSON.parse(results[4].content[0].text), { success: true, inserted: { id: 42 }, error: null });
 });
+
+
+test('Supabase never follows provider redirects or forwards requests outside the approved endpoint', { timeout: 15000 }, async t => {
+  const { createServer } = require('node:http');
+  const redirected = [];
+  const sink = createServer(async (req, res) => {
+    for await (const _ of req) { /* synthetic fixture only */ }
+    redirected.push(req.method);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('[{"id":42}]');
+  });
+  sink.listen(0, '127.0.0.1');
+  await once(sink, 'listening');
+  const requests = [];
+  const http = createServer(async (req, res) => {
+    for await (const _ of req) { /* consume request */ }
+    requests.push(req.method);
+    if (requests.length <= 2) {
+      res.writeHead(requests.length === 1 ? 302 : 307, {
+        Location: 'http://127.0.0.1:' + sink.address().port + '/unapproved',
+      });
+      res.end('private-provider-body');
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[{"id":42}]');
+    }
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token',
+      SUPABASE_URL: 'http://127.0.0.1:' + http.address().port,
+      SUPABASE_ANON_KEY: 'test-only-key', SUPABASE_MCP_ALLOWED_TABLES: 'items' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(() => {
+    child.kill();
+    http.closeAllConnections(); http.close();
+    sink.closeAllConnections(); sink.close();
+  });
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const results = [];
+  for (let id = 1; id <= 4; id++) {
+    const insert = id % 2 === 0;
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+      params: { _meta: meta, name: insert ? 'supabase_insert' : 'supabase_query',
+        arguments: insert ? { table: 'items', data: { id: 42 } } : { table: 'items', limit: 1 } } }) + '\n');
+    const line = await lines.next();
+    assert.equal(line.done, false);
+    const response = JSON.parse(line.value);
+    assert.equal(response.id, id);
+    results.push(response.result);
+  }
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+  assert.deepEqual(requests, ['GET', 'POST', 'GET', 'POST']);
+  assert.deepEqual(redirected, []);
+  assert.deepEqual(results.map(result => result.isError), [true, true, false, false]);
+  assert.equal(results[0].content[0].text, 'Supabase provider redirect refused');
+  assert.equal(results[1].content[0].text, 'Supabase insert redirect refused; write may have committed; do not retry blindly');
+  assert.deepEqual(JSON.parse(results[2].content[0].text), { rows: [{ id: 42 }], count: 1, error: null });
+  assert.deepEqual(JSON.parse(results[3].content[0].text), { success: true, inserted: { id: 42 }, error: null });
+});
