@@ -78,7 +78,12 @@ export const supabaseQueryTool: MCPTool = {
       },
     });
     if (!response.ok) return { rows: [], count: 0, error: await response.text() };
-    const rows: unknown[] = await response.json();
+    const rows: unknown = await response.json();
+    // Validate actual returned rows against the requested bound, not just the URL.
+    if (!Array.isArray(rows) || rows.length > input.limit ||
+        rows.some((row) => row === null || typeof row !== 'object' || Array.isArray(row))) {
+      return { rows: [], count: 0, error: 'Supabase query response violates bounded row contract' };
+    }
     return { rows, count: rows.length, error: null };
   },
 };

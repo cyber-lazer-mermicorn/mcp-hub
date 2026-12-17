@@ -207,3 +207,53 @@ test('Supabase insert requires one returned row and never replays uncertain writ
     success: true, inserted: { id: 42, name: 'fixture' }, error: null,
   });
 });
+
+test('Supabase SELECT accepts only bounded arrays of rows', { timeout: 15000 }, async t => {
+  const { createServer } = require('node:http');
+  const replies = [[null], [7], [[1]], [{ id: 1 }, { id: 2 }, { id: 3 }], [], [{ id: 42 }, { id: 43 }]];
+  const requests = [];
+  const http = createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(replies[requests.length - 1] ?? []));
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, MCP_API_TOKEN: 'test-only-token',
+      SUPABASE_URL: 'http://127.0.0.1:' + http.address().port,
+      SUPABASE_ANON_KEY: 'test-only-key', SUPABASE_MCP_ALLOWED_TABLES: 'items' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  t.after(() => { child.kill(); http.closeAllConnections(); http.close(); });
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const results = [];
+  for (let id = 1; id <= replies.length; id++) {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+      params: { _meta: meta, name: 'supabase_query', arguments: { table: 'items', limit: 2 } } }) + '\n');
+    const line = await lines.next();
+    assert.equal(line.done, false);
+    const response = JSON.parse(line.value);
+    assert.equal(response.id, id);
+    results.push(response.result);
+  }
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+  assert.equal(requests.length, replies.length);
+  for (const request of requests) {
+    assert.equal(request.method, 'GET');
+    const url = new URL(request.url, 'http://localhost');
+    assert.equal(url.pathname, '/rest/v1/items');
+    assert.equal(url.searchParams.get('limit'), '2');
+  }
+  assert.deepEqual(results.map(result => result.isError), [true, true, true, true, false, false]);
+  assert.deepEqual(JSON.parse(results[4].content[0].text), { rows: [], count: 0, error: null });
+  assert.deepEqual(JSON.parse(results[5].content[0].text), {
+    rows: [{ id: 42 }, { id: 43 }], count: 2, error: null,
+  });
+});
