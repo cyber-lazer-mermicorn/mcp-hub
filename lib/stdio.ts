@@ -55,16 +55,16 @@ async function run(): Promise<void> {
         } });
       }
       const info = meta[INFO_KEY];
-      if (!object(info) || typeof info.name !== 'string' || typeof info.version !== 'string' ||
+      if ((info !== undefined && (!object(info) || typeof info.name !== 'string' || typeof info.version !== 'string')) ||
           !object(meta[CAPABILITIES_KEY])) {
         return error(id, -32602, 'Invalid client metadata');
       }
     }
     const result = (value: Obj) => send({ jsonrpc: '2.0', id,
-      result: modern ? { ...value, resultType: 'complete' } : value });
+      result: modern ? { ...value, resultType: 'complete',
+        _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } } : value });
     if (message.method === 'server/discover') {
       return result({ supportedVersions: [MODERN_VERSION], capabilities: { tools: {} },
-        _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO },
         ttlMs: 0, cacheScope: 'private' });
     }
     if (message.method === 'initialize') {
@@ -80,7 +80,8 @@ async function run(): Promise<void> {
     if (!modern && message.method === 'ping') return result({});
     if (!modern && phase !== 'ready') return error(id, -32002, 'Server not initialized');
     try {
-      if (message.method === 'tools/list') return result({ tools: server.describeTools() });
+      if (message.method === 'tools/list') return result({ tools: server.describeTools(),
+        ...(modern ? { ttlMs: 0, cacheScope: 'private' } : {}) });
       if (message.method === 'tools/call') {
         if (!object(params) || typeof params.name !== 'string' ||
             (params.arguments !== undefined && !object(params.arguments))) {
