@@ -112,7 +112,13 @@ export const supabaseInsertTool: MCPTool = {
       body: JSON.stringify(input.data),
     });
     if (!response.ok) return { success: false, inserted: null, error: await response.text() };
-    const inserted: unknown[] = await response.json();
-    return { success: true, inserted: inserted[0] ?? null, error: null };
+    const inserted: unknown = await response.json();
+    // A 2xx alone is not confirmation of the requested single-row write.
+    // Do not replay: the provider may already have committed the mutation.
+    if (!Array.isArray(inserted) || inserted.length !== 1 ||
+        inserted[0] === null || typeof inserted[0] !== 'object' || Array.isArray(inserted[0])) {
+      return { success: false, inserted: null, error: 'Supabase insert acknowledgment not confirmed' };
+    }
+    return { success: true, inserted: inserted[0], error: null };
   },
 };
