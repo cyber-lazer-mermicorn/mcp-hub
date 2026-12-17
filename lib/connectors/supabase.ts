@@ -6,6 +6,29 @@ const MAX_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 60_000;
 
+const INVALID_PROVIDER_URL = 'SUPABASE_URL must use HTTPS or literal loopback HTTP and must not contain user credentials';
+
+function validProviderUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password) return false;
+    return url.protocol === 'https:' || (url.protocol === 'http:' &&
+      (url.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(url.hostname)));
+  } catch { return false; }
+}
+
+// Only fixed categories and a numeric status are logged; never the Location,
+// provider origin, credentials or response body.
+function reportRedirect(response: Response, endpoint: URL): void {
+  let relation = 'missing';
+  const location = response.headers.get('location');
+  if (location !== null) {
+    try { relation = new URL(location, endpoint).origin === endpoint.origin ? 'same' : 'different'; }
+    catch { relation = 'invalid'; }
+  }
+  process.stderr.write(`Supabase redirect refused: status=${response.status} location_origin=${relation}\n`);
+}
+
 const INVALID_TIMEOUT = 'SUPABASE_MCP_TIMEOUT_MS must be an integer from 100 to 60000';
 
 function providerDeadline(): AbortSignal | null {
@@ -99,12 +122,13 @@ export const supabaseQueryTool: MCPTool = {
     rows: z.array(z.unknown()),
     count: z.number(),
     error: z.string().nullable(),
-    failureCode: z.enum(['response_too_large', 'redirect_blocked', 'query_timeout', 'invalid_timeout_config']).optional(),
+    failureCode: z.enum(['response_too_large', 'redirect_blocked', 'query_timeout', 'invalid_timeout_config', 'invalid_provider_url']).optional(),
   }),
   handler: async (raw) => {
     const input = supabaseQueryToolInputSchema.parse(raw);
     requireApprovedTable(input.table);
     const { url, anonKey } = getSupabaseConfig();
+    if (!validProviderUrl(url)) return { rows: [], count: 0, error: INVALID_PROVIDER_URL, failureCode: 'invalid_provider_url' };
     const endpoint = restUrl(url, input.table);
     endpoint.searchParams.set('select', input.select);
     endpoint.searchParams.set('limit', String(input.limit));
@@ -126,6 +150,7 @@ export const supabaseQueryTool: MCPTool = {
         },
       });
       if (response.status >= 300 && response.status < 400) {
+        reportRedirect(response, endpoint);
         await response.body?.cancel().catch(() => {});
         return { rows: [], count: 0, error: 'Supabase provider redirect refused', failureCode: 'redirect_blocked' };
       }
@@ -159,16 +184,18 @@ export const supabaseInsertTool: MCPTool = {
     success: z.boolean(),
     inserted: z.unknown().nullable(),
     error: z.string().nullable(),
-    failureCode: z.enum(['insert_ack_too_large', 'insert_redirect_blocked', 'insert_timeout', 'invalid_timeout_config']).optional(),
+    failureCode: z.enum(['insert_ack_too_large', 'insert_redirect_blocked', 'insert_timeout', 'invalid_timeout_config', 'invalid_provider_url']).optional(),
   }),
   handler: async (raw) => {
     const input = supabaseInsertToolInputSchema.parse(raw);
     requireApprovedTable(input.table);
     const { url, anonKey } = getSupabaseConfig();
+    if (!validProviderUrl(url)) return { success: false, inserted: null, error: INVALID_PROVIDER_URL, failureCode: 'invalid_provider_url' };
+    const endpoint = restUrl(url, input.table);
     const signal = providerDeadline();
     if (signal === null) return { success: false, inserted: null, error: INVALID_TIMEOUT, failureCode: 'invalid_timeout_config' };
     try {
-      const response = await fetch(restUrl(url, input.table), {
+      const response = await fetch(endpoint, {
         // Following a 307/308 could replay this mutation at another endpoint.
         redirect: 'manual',
         signal,
@@ -182,6 +209,7 @@ export const supabaseInsertTool: MCPTool = {
         body: JSON.stringify(input.data),
       });
       if (response.status >= 300 && response.status < 400) {
+        reportRedirect(response, endpoint);
         await response.body?.cancel().catch(() => {});
         return { success: false, inserted: null, error: 'Supabase insert redirect refused; write may have committed; do not retry blindly', failureCode: 'insert_redirect_blocked' };
       }

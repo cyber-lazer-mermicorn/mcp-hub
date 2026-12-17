@@ -103,7 +103,9 @@ async function run(): Promise<void> {
             'Supabase provider redirect refused' :
           params.name === 'supabase_insert' && failureCode === 'insert_redirect_blocked' ?
             'Supabase insert redirect refused; write may have committed; do not retry blindly' :
-            (params.name === 'supabase_query' || params.name === 'supabase_insert') && failureCode === 'invalid_timeout_config' ?
+            (params.name === 'supabase_query' || params.name === 'supabase_insert') && failureCode === 'invalid_provider_url' ?
+            'SUPABASE_URL must use HTTPS or literal loopback HTTP and must not contain user credentials' :
+          (params.name === 'supabase_query' || params.name === 'supabase_insert') && failureCode === 'invalid_timeout_config' ?
             'SUPABASE_MCP_TIMEOUT_MS must be an integer from 100 to 60000' :
           params.name === 'supabase_query' && failureCode === 'query_timeout' ?
             'Supabase query deadline exceeded' :
